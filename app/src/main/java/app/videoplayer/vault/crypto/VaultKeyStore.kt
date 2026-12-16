@@ -12,7 +12,7 @@ import java.util.Arrays
 /**
  * Stores one random vault root key wrapped by the master password.
  * Changing the master password re-wraps this 32-byte key; video data is
- * untouched. The root key is required in addition to an individual password.
+ * untouched. Individual-password videos additionally require their password.
  */
 object VaultKeyStore {
     private val magic = "PVKEY001".toByteArray(Charsets.US_ASCII)
@@ -38,11 +38,11 @@ object VaultKeyStore {
     fun unlock(file: File, masterPassword: CharArray): ByteArray {
         require(file.isFile) { "Vault has not been initialized." }
         DataInputStream(FileInputStream(file)).use { input ->
-            val readMagic = ByteArray(magic.size).also(input::readFully)
+            val readMagic = ByteArray(magic.size).also { input.readFully(it) }
             if (!readMagic.contentEquals(magic)) throw SecurityException("Invalid vault key file.")
-            val salt = ByteArray(SALT_SIZE).also(input::readFully)
-            val nonce = ByteArray(NONCE_SIZE).also(input::readFully)
-            val wrapped = ByteArray(WRAPPED_SIZE).also(input::readFully)
+            val salt = ByteArray(SALT_SIZE).also { input.readFully(it) }
+            val nonce = ByteArray(NONCE_SIZE).also { input.readFully(it) }
+            val wrapped = ByteArray(WRAPPED_SIZE).also { input.readFully(it) }
             if (input.read() != -1) throw SecurityException("Invalid vault key file length.")
             val passwordKey = PvidCrypto.derivePasswordKey(masterPassword, salt)
             return try {
@@ -82,17 +82,21 @@ object VaultKeyStore {
         val part = File.createTempFile(file.name, ".part", parent)
         try {
             FileOutputStream(part).use { raw ->
-                DataOutputStream(raw).use { output ->
-                    output.write(magic)
-                    output.write(salt)
-                    output.write(nonce)
-                    output.write(wrapped)
-                    output.flush()
-                }
+                val output = DataOutputStream(raw)
+                output.write(magic)
+                output.write(salt)
+                output.write(nonce)
+                output.write(wrapped)
+                output.flush()
+                // Sync before FileOutputStream closes the descriptor.
                 raw.fd.sync()
             }
             try {
-                Files.move(part.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                Files.move(
+                    part.toPath(), file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
             } catch (_: Exception) {
                 Files.move(part.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
