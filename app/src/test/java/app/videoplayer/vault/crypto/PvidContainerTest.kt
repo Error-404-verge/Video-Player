@@ -25,6 +25,7 @@ class PvidContainerTest {
         encrypted.copyTo(copy)
         PvidContainer.open(copy, "master-pass-123".toCharArray()).use { reader ->
             assertEquals(original.size.toLong(), reader.plaintextSize)
+            assertEquals("source.mp4", reader.originalFileName)
             val range = ByteArray(4096)
             val start = PvidHeader.CHUNK_SIZE.toLong() - 1200L
             val count = reader.readAt(start, range, 0, range.size)
@@ -48,6 +49,7 @@ class PvidContainerTest {
         assertEquals(PvidHeader.MODE_INDIVIDUAL, info.credentialMode)
         PvidContainer.open(encrypted, "individual-only-123".toCharArray()).use { reader ->
             assertEquals(source.length(), reader.plaintextSize)
+            assertEquals("source.bin", reader.originalFileName)
         }
         try {
             PvidContainer.open(encrypted, "wrong-password-123".toCharArray())
@@ -81,6 +83,23 @@ class PvidContainerTest {
     }
 
     @Test
+    fun encryptedFileDoesNotExposeOriginalNameInHeaderOrDiskName() {
+        val directory = createTempDir(prefix = "pvid-private-name")
+        val source = File(directory, "personal-family-video.mp4").apply {
+            writeBytes(ByteArray(16_000) { (it % 211).toByte() })
+        }
+        val encrypted = File(directory, "1.pvid")
+        PvidContainer.encryptFile(source, encrypted, "hidden-name-test".toCharArray(),
+            PvidHeader.MODE_MASTER)
+        val onDisk = encrypted.readBytes().toString(Charsets.ISO_8859_1)
+        org.junit.Assert.assertFalse(onDisk.contains("personal-family-video.mp4"))
+        PvidContainer.open(encrypted, "hidden-name-test".toCharArray()).use { reader ->
+            assertEquals("personal-family-video.mp4", reader.originalFileName)
+        }
+        directory.deleteRecursively()
+    }
+
+    @Test
     fun changingFileCredentialDoesNotRewriteEncryptedMedia() {
         val directory = createTempDir(prefix = "pvid-password")
         val source = File(directory, "source.bin").apply {
@@ -89,7 +108,7 @@ class PvidContainerTest {
         val encrypted = File(directory, "sample.pvid")
         PvidContainer.encryptFile(source, encrypted, "old-individual-123".toCharArray(),
             PvidHeader.MODE_INDIVIDUAL)
-        val before = encrypted.readBytes().copyOfRange(PvidHeader.HEADER_SIZE, encrypted.length().toInt())
+        val before = encrypted.readBytes().copyOfRange(PvidHeader.CURRENT_HEADER_SIZE, encrypted.length().toInt())
 
         PvidContainer.open(encrypted, "old-individual-123".toCharArray()).use { reader ->
             RandomAccessFile(encrypted, "rw").use { random ->
@@ -98,7 +117,7 @@ class PvidContainerTest {
             }
         }
 
-        val after = encrypted.readBytes().copyOfRange(PvidHeader.HEADER_SIZE, encrypted.length().toInt())
+        val after = encrypted.readBytes().copyOfRange(PvidHeader.CURRENT_HEADER_SIZE, encrypted.length().toInt())
         assertArrayEquals(before, after)
         try {
             PvidContainer.open(encrypted, "old-individual-123".toCharArray())

@@ -58,10 +58,13 @@ class MainActivity : Activity() {
     private var player: ExoPlayer? = null
     private var playerReader: PvidReader? = null
 
-    private var sourceUri: Uri? = null
-    private var sourceName: String = "video"
-    private var sourceSize: Long = 0L
+    private data class SourceVideo(val uri: Uri, val name: String, val size: Long)
+    private data class BatchDecryptItem(val uri: Uri, val title: String, val password: CharArray,
+        val legacySecond: CharArray?, val deleteEncrypted: Boolean)
+    private var sourceVideos: List<SourceVideo> = emptyList()
     private var pendingCredential: CharArray? = null
+    private var pendingBatchDecrypt: List<BatchDecryptItem> = emptyList()
+    private var busyText: TextView? = null
     private var pendingCredentialMode: Int = PvidHeader.MODE_MASTER
     private var pendingDeleteOriginal = false
 
@@ -99,6 +102,8 @@ class MainActivity : Activity() {
         releasePlayback()
         clearPendingEncryption()
         clearPendingDecryption()
+        pendingBatchDecrypt.forEach { wipe(it.password); wipe(it.legacySecond) }
+        pendingBatchDecrypt = emptyList()
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -184,13 +189,13 @@ class MainActivity : Activity() {
             "Private Video Player",
             "Encrypt videos into portable files, play them securely, or decrypt them back to normal video files."
         )
-        add(screen.body, button("Encrypt a video", true).apply {
+        add(screen.body, button("Encrypt videos", true).apply {
             setOnClickListener { chooseSourceVideo() }
         })
         add(screen.body, button("Open encrypted video").apply {
             setOnClickListener { chooseProtectedFile(REQUEST_OPEN_PVID) }
         })
-        add(screen.body, button("Decrypt video").apply {
+        add(screen.body, button("Decrypt videos").apply {
             setOnClickListener { chooseProtectedFile(REQUEST_DECRYPT_PVID) }
         })
         add(screen.body, button("Change an encrypted file's password").apply {
@@ -325,6 +330,7 @@ class MainActivity : Activity() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "video/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
@@ -335,6 +341,7 @@ class MainActivity : Activity() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, requestCode == REQUEST_DECRYPT_PVID)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
@@ -358,59 +365,86 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != Activity.RESULT_OK) {
             when (requestCode) {
+                REQUEST_SOURCE -> sourceVideos = emptyList()
                 REQUEST_ENCRYPT_FOLDER -> {
                     clearPendingEncryption()
-                    sourceUri = null
+                    sourceVideos = emptyList()
                 }
-                REQUEST_DECRYPT_FOLDER -> clearPendingDecryption()
+                REQUEST_DECRYPT_FOLDER -> {
+                    clearPendingDecryption()
+                    pendingBatchDecrypt.forEach { wipe(it.password); wipe(it.legacySecond) }
+                    pendingBatchDecrypt = emptyList()
+                }
             }
             return
         }
-        val uri = data?.data ?: return
+        val resultIntent = data ?: return
+        val uri = resultIntent.data ?: resultIntent.clipData?.getItemAt(0)?.uri ?: return
         when (requestCode) {
             REQUEST_SOURCE -> {
-                keepPermission(data)
-                val size = querySize(uri)
-                if (size == null || size <= 0L) {
-                    toast("Could not read the selected video's size. Choose a local video from Downloads or Files.")
-                    return
+                val selected = mutableListOf<Uri>()
+                val clip = resultIntent.clipData
+                if (clip != null) {
+                    for (index in 0 until clip.itemCount) clip.getItemAt(index).uri?.let { selected += it }
+                } else selected += uri
+                val items = mutableListOf<SourceVideo>()
+                for (source in selected.distinct()) {
+                    keepPermission(resultIntent, source)
+                    val size = querySize(source)
+                    if (size == null || size <= 0L) {
+                        toast("One selected video has an unknown size or cannot be read. Select local downloaded videos.")
+                        return
+                    }
+                    items += SourceVideo(source, queryDisplayName(source) ?: "video.mp4", size)
                 }
-                sourceUri = uri
-                sourceName = queryDisplayName(uri) ?: "video.mp4"
-                sourceSize = size
+                if (items.isEmpty()) { toast("No videos selected."); return }
+                sourceVideos = items
                 showEncryptDialog()
             }
             REQUEST_ENCRYPT_FOLDER -> {
-                keepPermission(data)
+                keepPermission(resultIntent)
                 saveFolder(KEY_ENCRYPT_FOLDER, uri)
                 encryptIntoSavedFolder()
             }
             REQUEST_DECRYPT_FOLDER -> {
-                keepPermission(data)
+                keepPermission(resultIntent)
                 saveFolder(KEY_DECRYPT_FOLDER, uri)
-                decryptIntoSavedFolder()
+                val folder = getSavedFolder(KEY_DECRYPT_FOLDER)
+                if (pendingBatchDecrypt.isNotEmpty() && folder != null) decryptBatchIntoFolder(folder)
+                else decryptIntoSavedFolder()
             }
             REQUEST_SETTINGS_ENCRYPT_FOLDER -> {
-                keepPermission(data)
+                keepPermission(resultIntent)
                 saveFolder(KEY_ENCRYPT_FOLDER, uri)
                 showSettings()
                 toast("Encrypted-video folder updated.")
             }
             REQUEST_SETTINGS_DECRYPT_FOLDER -> {
-                keepPermission(data)
+                keepPermission(resultIntent)
                 saveFolder(KEY_DECRYPT_FOLDER, uri)
                 showSettings()
                 toast("Decrypted-video folder updated.")
             }
-            REQUEST_OPEN_PVID, REQUEST_DECRYPT_PVID, REQUEST_CHANGE_PVID_PASSWORD -> {
-                keepPermission(data)
+            REQUEST_OPEN_PVID, REQUEST_CHANGE_PVID_PASSWORD -> {
+                keepPermission(resultIntent)
                 inspectProtectedFile(uri, requestCode)
+            }
+            REQUEST_DECRYPT_PVID -> {
+                val selected = mutableListOf<Uri>()
+                val clip = resultIntent.clipData
+                if (clip != null) {
+                    for (index in 0 until clip.itemCount) clip.getItemAt(index).uri?.let { selected += it }
+                } else selected += uri
+                val unique = selected.distinct()
+                unique.forEach { keepPermission(resultIntent, it) }
+                if (unique.size > 1) startBatchDecryptCollection(unique)
+                else inspectProtectedFile(uri, requestCode)
             }
         }
     }
 
-    private fun keepPermission(data: Intent) {
-        val uri = data.data ?: return
+    private fun keepPermission(data: Intent, selectedUri: Uri? = data.data) {
+        val uri = selectedUri ?: return
         val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         if ((data.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0 && flags != 0) {
             try { contentResolver.takePersistableUriPermission(uri, flags) } catch (_: Exception) { }
@@ -459,8 +493,12 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
         }
-        add(panel, label("Source: " + sourceName, 14f), 2)
-        add(panel, label(formatBytes(sourceSize) + " · The original is not changed unless you request deletion.", 12f)
+        val totalBytes = sourceVideos.sumOf { it.size }
+        add(panel, label("Selected: " + sourceVideos.size + " video(s)", 14f), 2)
+        add(panel, label(sourceVideos.take(6).joinToString("\n") { "• " + it.name } +
+            if (sourceVideos.size > 6) "\n…and " + (sourceVideos.size - 6) + " more" else "", 12f)
+            .apply { setTextColor(Color.rgb(170, 162, 190)) }, 4)
+        add(panel, label(formatBytes(totalBytes) + " total · Originals are kept unless you request deletion.", 12f)
             .apply { setTextColor(Color.rgb(170, 162, 190)) }, 8)
         add(panel, label("ENCRYPT WITH", 12f).apply {
             typeface = Typeface.DEFAULT_BOLD
@@ -490,7 +528,7 @@ class MainActivity : Activity() {
         individual.visibility = View.GONE
         individualConfirm.visibility = View.GONE
         val deleteOriginal = CheckBox(this).apply {
-            text = "Delete original unencrypted video after successful encryption"
+            text = "Delete original unencrypted videos after successful encryption"
             setTextColor(Color.WHITE)
         }
         add(panel, deleteOriginal, 0)
@@ -507,9 +545,9 @@ class MainActivity : Activity() {
         refresh()
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Encrypt video")
+            .setTitle(if (sourceVideos.size == 1) "Encrypt video" else "Encrypt " + sourceVideos.size + " videos")
             .setView(panel)
-            .setNegativeButton("Cancel") { _, _ -> wipe(savedMaster); sourceUri = null }
+            .setNegativeButton("Cancel") { _, _ -> wipe(savedMaster); sourceVideos = emptyList() }
             .setPositiveButton("Continue", null)
             .create()
         dialog.setOnShowListener {
@@ -552,6 +590,18 @@ class MainActivity : Activity() {
         pendingDeleteOriginal = false
     }
 
+    private fun nextEncryptedNumber(directory: DocumentFile): Int {
+        val highest = directory.listFiles().mapNotNull { file ->
+            Regex("^(\\d+)\\.pvid$", RegexOption.IGNORE_CASE)
+                .matchEntire(file.name ?: "")?.groupValues?.get(1)?.toIntOrNull()
+        }.maxOrNull() ?: 0
+        return highest + 1
+    }
+
+    private fun updateBusyText(message: String) {
+        busyText?.text = message
+    }
+
     private fun encryptIntoSavedFolder() {
         val folder = getSavedFolder(KEY_ENCRYPT_FOLDER)
         if (folder == null) {
@@ -562,63 +612,77 @@ class MainActivity : Activity() {
     }
 
     private fun encryptIntoFolder(directory: DocumentFile) {
-        val source = sourceUri ?: run { clearPendingEncryption(); return }
+        val sources = sourceVideos.toList()
+        if (sources.isEmpty()) { clearPendingEncryption(); toast("Select at least one video."); return }
         val password = pendingCredential?.copyOf() ?: run {
             toast("Choose a password before encrypting.")
             return
         }
         val mode = pendingCredentialMode
         val deleteSource = pendingDeleteOriginal
-        val title = sourceName
-        val size = sourceSize
-        val outputName = safeFileName(title) + ".pvid"
-        val destination = createUniqueFile(directory, outputName, "application/octet-stream")
-        if (destination == null) {
-            wipe(password)
-            clearPendingEncryption()
-            showError("Cannot create encrypted file", "The selected encrypted-video folder is not writable.")
-            return
-        }
-        showBusy("Encrypting video to the selected folder…")
+        val firstNumber = nextEncryptedNumber(directory)
+        showBusy("Preparing batch encryption…")
         worker.execute {
+            val completed = mutableListOf<String>()
+            val keptOriginals = mutableListOf<String>()
+            var failedName: String? = null
             try {
-                val input = contentResolver.openInputStream(source)
-                    ?: throw IllegalStateException("Could not open the original video.")
-                val output = contentResolver.openOutputStream(destination.uri, "w")
-                    ?: throw IllegalStateException("Could not write to the selected encrypted-video folder.")
-                input.use { inStream ->
-                    output.use { outStream ->
-                        PvidContainer.encryptStream(inStream, size, outStream, password, mode)
+                sources.forEachIndexed { index, source ->
+                    mainHandler.post { updateBusyText("Encrypting " + (index + 1) + " of " + sources.size + "…") }
+                    val outputName = (firstNumber + index).toString() + ".pvid"
+                    val destination = createUniqueFile(directory, outputName, "application/octet-stream")
+                        ?: throw IllegalStateException("Could not create " + outputName + ".")
+                    try {
+                        val input = contentResolver.openInputStream(source.uri)
+                            ?: throw IllegalStateException("Could not open " + source.name + ".")
+                        val output = contentResolver.openOutputStream(destination.uri, "w")
+                            ?: throw IllegalStateException("Could not write " + outputName + ".")
+                        input.use { inStream ->
+                            output.use { outStream ->
+                                PvidContainer.encryptStream(inStream, source.size, outStream, password, mode, source.name)
+                            }
+                        }
+                        val actual = destination.length()
+                        check(actual <= 0L || actual == expectedEncryptedLength(source.size)) {
+                            "Encrypted output validation failed for " + source.name + "."
+                        }
+                        completed += outputName
+                        if (deleteSource) {
+                            val deleted = try { DocumentFile.fromSingleUri(this, source.uri)?.delete() == true }
+                                catch (_: Exception) { false }
+                            if (!deleted) keptOriginals += source.name
+                        }
+                    } catch (error: Exception) {
+                        try { destination?.delete() } catch (_: Exception) { }
+                        failedName = source.name
+                        throw error
                     }
                 }
-                val expected = expectedEncryptedLength(size)
-                val actual = destination.length()
-                check(actual <= 0L || actual == expected) { "The encrypted file did not finish writing correctly." }
-                val originalDeleted = if (deleteSource) {
-                    try { DocumentFile.fromSingleUri(this, source)?.delete() == true } catch (_: Exception) { false }
-                } else false
                 mainHandler.post {
                     dismissBusy()
                     clearPendingEncryption()
-                    sourceUri = null
-                    val message = "Encrypted file saved as " + (destination.name ?: outputName) +
-                        if (deleteSource) {
-                            if (originalDeleted) ". The original unencrypted video was deleted."
-                            else ". Android did not allow deleting the original; it has been kept."
-                        } else ". The original unencrypted video was kept."
-                    AlertDialog.Builder(this)
-                        .setTitle("Encryption complete")
-                        .setMessage(message)
-                        .setPositiveButton("Done") { _, _ -> showHome() }
-                        .show()
+                    sourceVideos = emptyList()
+                    val message = "Encrypted " + completed.size + " video(s): " + completed.joinToString(", ") +
+                        (if (deleteSource && keptOriginals.isNotEmpty())
+                            "\nOriginals Android kept: " + keptOriginals.joinToString(", ")
+                         else if (deleteSource) "\nOriginal videos were deleted after successful encryption."
+                         else "\nOriginal videos were kept.") +
+                        "\nOriginal filenames are encrypted inside each .pvid file."
+                    AlertDialog.Builder(this).setTitle("Batch encryption complete")
+                        .setMessage(message).setPositiveButton("Done") { _, _ -> showHome() }.show()
                 }
             } catch (error: Exception) {
-                try { destination.delete() } catch (_: Exception) { }
                 mainHandler.post {
                     dismissBusy()
                     clearPendingEncryption()
-                    sourceUri = null
-                    showError("Encryption failed", error.message ?: "The original video has been kept.")
+                    sourceVideos = emptyList()
+                    val message = "Encrypted " + completed.size + " of " + sources.size + " video(s)." +
+                        (if (completed.isNotEmpty()) "\nCompleted: " + completed.joinToString(", ") else "") +
+                        "\nFailed: " + (failedName ?: "unknown") +
+                        "\n" + (error.message ?: "Encryption failed.") +
+                        "\nOriginals not yet processed were kept."
+                    AlertDialog.Builder(this).setTitle("Batch encryption stopped")
+                        .setMessage(message).setPositiveButton("Done") { _, _ -> showHome() }.show()
                 }
             } finally { wipe(password) }
         }
@@ -649,7 +713,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showCredentialDialog(uri: Uri, title: String, info: PvidFileInfo, decrypt: Boolean) {
+    private fun showCredentialDialog(
+        uri: Uri, title: String, info: PvidFileInfo, decrypt: Boolean,
+        onBatchCredential: ((CharArray, CharArray?, Boolean) -> Unit)? = null,
+        onBatchCancel: (() -> Unit)? = null
+    ) {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
@@ -684,8 +752,8 @@ class MainActivity : Activity() {
         val dialog = AlertDialog.Builder(this)
             .setTitle(if (decrypt) "Decrypt " + title else "Unlock " + title)
             .setView(panel)
-            .setNegativeButton("Cancel") { _, _ -> wipe(saved) }
-            .setPositiveButton(if (decrypt) "Decrypt and save" else "Play video", null)
+            .setNegativeButton("Cancel") { _, _ -> wipe(saved); onBatchCancel?.invoke() }
+            .setPositiveButton(if (onBatchCredential != null) "Add password" else if (decrypt) "Decrypt and save" else "Play video", null)
             .create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -700,11 +768,134 @@ class MainActivity : Activity() {
                 first.text?.clear(); legacySecond?.text?.clear()
                 wipe(saved)
                 dialog.dismiss()
-                if (decrypt) beginDecryption(uri, title, password, legacyValue, deleteEncrypted?.isChecked == true)
+                if (onBatchCredential != null) onBatchCredential(password, legacyValue, deleteEncrypted?.isChecked == true)
+                else if (decrypt) beginDecryption(uri, title, password, legacyValue, deleteEncrypted?.isChecked == true)
                 else openForPlayback(uri, title, password, legacyValue, info.credentialMode)
             }
         }
         dialog.show()
+    }
+
+    private fun startBatchDecryptCollection(uris: List<Uri>) {
+        val collected = mutableListOf<BatchDecryptItem>()
+        collectBatchCredentialAt(uris, 0, collected)
+    }
+
+    private fun collectBatchCredentialAt(uris: List<Uri>, index: Int, collected: MutableList<BatchDecryptItem>) {
+        if (index >= uris.size) {
+            pendingBatchDecrypt = collected.toList()
+            val folder = getSavedFolder(KEY_DECRYPT_FOLDER)
+            if (folder == null) chooseFolder(REQUEST_DECRYPT_FOLDER) else decryptBatchIntoFolder(folder)
+            return
+        }
+        val uri = uris[index]
+        showBusy("Inspecting encrypted file " + (index + 1) + " of " + uris.size + "…")
+        worker.execute {
+            try {
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Could not open selected encrypted file.")
+                val info = input.use { PvidContainer.inspect(it) }
+                val title = queryDisplayName(uri) ?: "Protected video.pvid"
+                mainHandler.post {
+                    dismissBusy()
+                    showCredentialDialog(uri, title, info, true,
+                        onBatchCredential = { password, legacy, delete ->
+                            collected += BatchDecryptItem(uri, title, password, legacy, delete)
+                            collectBatchCredentialAt(uris, index + 1, collected)
+                        },
+                        onBatchCancel = {
+                            collected.forEach { wipe(it.password); wipe(it.legacySecond) }
+                            collected.clear()
+                            pendingBatchDecrypt = emptyList()
+                            showHome()
+                        })
+                }
+            } catch (error: Exception) {
+                mainHandler.post {
+                    dismissBusy()
+                    collected.forEach { wipe(it.password); wipe(it.legacySecond) }
+                    collected.clear()
+                    showError("Could not read encrypted file", error.message ?: "Choose supported .pvid files.")
+                }
+            }
+        }
+    }
+
+    private fun decryptBatchIntoFolder(directory: DocumentFile) {
+        val entries = pendingBatchDecrypt
+        if (entries.isEmpty()) { toast("No encrypted videos selected."); showHome(); return }
+        showBusy("Preparing batch decryption…")
+        worker.execute {
+            val restored = mutableListOf<String>()
+            val failures = mutableListOf<String>()
+            val keptEncrypted = mutableListOf<String>()
+            entries.forEachIndexed { index, entry ->
+                mainHandler.post { updateBusyText("Decrypting " + (index + 1) + " of " + entries.size + "…") }
+                var reader: PvidReader? = null
+                var destination: DocumentFile? = null
+                try {
+                    val descriptor = contentResolver.openFileDescriptor(entry.uri, "r")
+                        ?: throw IllegalStateException("Could not open encrypted source.")
+                    val openedReader = PvidContainer.open(descriptor, entry.password, entry.legacySecond)
+                    reader = openedReader
+                    val outputName = safeFileName(openedReader.originalFileName ?: decryptOutputName(entry.title))
+                    val createdDestination = createUniqueFile(directory, outputName, mimeForName(outputName))
+                        ?: throw IllegalStateException("Could not create restored file " + outputName + ".")
+                    destination = createdDestination
+                    val output = contentResolver.openOutputStream(createdDestination.uri, "w")
+                        ?: throw IllegalStateException("Could not write restored file " + outputName + ".")
+                    var position = 0L
+                    val buffer = ByteArray(PvidHeader.CHUNK_SIZE)
+                    try {
+                        output.use { out ->
+                            while (position < openedReader.plaintextSize) {
+                                val amount = minOf(buffer.size.toLong(), openedReader.plaintextSize - position).toInt()
+                                val count = openedReader.readAt(position, buffer, 0, amount)
+                                check(count == amount) { "Encrypted video ended unexpectedly." }
+                                out.write(buffer, 0, count)
+                                Arrays.fill(buffer, 0, count, 0.toByte())
+                                position += count.toLong()
+                            }
+                            out.flush()
+                        }
+                    } finally { Arrays.fill(buffer, 0) }
+                    check(position == openedReader.plaintextSize) { "Restored video size validation failed." }
+                    val outputLength = createdDestination.length()
+                    check(outputLength <= 0L || outputLength == openedReader.plaintextSize) {
+                        "Restored video failed its size check."
+                    }
+                    val usedMaster = openedReader.credentialMode == PvidHeader.MODE_MASTER
+                    openedReader.close()
+                    reader = null
+                    restored += createdDestination.name ?: outputName
+                    if (entry.deleteEncrypted) {
+                        val deleted = try { DocumentFile.fromSingleUri(this, entry.uri)?.delete() == true }
+                            catch (_: Exception) { false }
+                        if (!deleted) keptEncrypted += entry.title
+                    }
+                    if (usedMaster && !MasterPasswordStore.hasPassword(this)) {
+                        try { MasterPasswordStore.save(this, entry.password) } catch (_: Exception) { }
+                    }
+                } catch (error: Exception) {
+                    reader?.close()
+                    try { destination?.delete() } catch (_: Exception) { }
+                    failures += entry.title + ": " + (error.message ?: "Decryption failed")
+                } finally {
+                    wipe(entry.password)
+                    wipe(entry.legacySecond)
+                }
+            }
+            pendingBatchDecrypt = emptyList()
+            mainHandler.post {
+                dismissBusy()
+                val message = "Restored " + restored.size + " of " + entries.size + " video(s)." +
+                    (if (restored.isNotEmpty()) "\nRestored: " + restored.joinToString(", ") else "") +
+                    (if (failures.isNotEmpty()) "\n\nFailed:\n" + failures.joinToString("\n") else "") +
+                    (if (keptEncrypted.isNotEmpty()) "\n\nEncrypted originals Android kept:\n" + keptEncrypted.joinToString(", ") else "")
+                AlertDialog.Builder(this).setTitle("Batch decryption complete")
+                    .setMessage(message).setPositiveButton("Done") { _, _ -> showHome() }.show()
+            }
+        }
     }
 
     private fun openForPlayback(uri: Uri, title: String, password: CharArray,
@@ -723,7 +914,7 @@ class MainActivity : Activity() {
                 }
                 mainHandler.post {
                     dismissBusy()
-                    startPlayback(title.removeSuffix(".pvid"), opened)
+                    startPlayback(opened.originalFileName ?: title.removeSuffix(".pvid"), opened)
                 }
             } catch (error: Exception) {
                 reader?.close()
@@ -771,18 +962,10 @@ class MainActivity : Activity() {
         val legacySecond = pendingLegacySecondPassword?.copyOf()
         val title = pendingDecryptTitle
         val deleteEncrypted = pendingDeleteEncrypted
-        val outputName = decryptOutputName(title)
-        val mime = mimeForName(outputName)
-        val destination = createUniqueFile(directory, outputName, mime)
-        if (destination == null) {
-            wipe(password); wipe(legacySecond)
-            clearPendingDecryption()
-            showError("Cannot create decrypted video", "The selected decrypted-video folder is not writable.")
-            return
-        }
         showBusy("Decrypting video to the selected folder…")
         worker.execute {
             var reader: PvidReader? = null
+            var destination: DocumentFile? = null
             try {
                 val descriptor = contentResolver.openFileDescriptor(uri, "r")
                     ?: throw IllegalStateException("Could not open the encrypted file.")
@@ -790,7 +973,11 @@ class MainActivity : Activity() {
                 reader = openedReader
                 val plainSize = openedReader.plaintextSize
                 val usedMasterPassword = openedReader.credentialMode == PvidHeader.MODE_MASTER
-                val output = contentResolver.openOutputStream(destination.uri, "w")
+                val outputName = safeFileName(openedReader.originalFileName ?: decryptOutputName(title))
+                val createdDestination = createUniqueFile(directory, outputName, mimeForName(outputName))
+                    ?: throw IllegalStateException("Could not create restored video " + outputName + ".")
+                destination = createdDestination
+                val output = contentResolver.openOutputStream(createdDestination.uri, "w")
                     ?: throw IllegalStateException("Could not write to the decrypted-video folder.")
                 var position = 0L
                 val buffer = ByteArray(PvidHeader.CHUNK_SIZE)
@@ -810,7 +997,7 @@ class MainActivity : Activity() {
                     Arrays.fill(buffer, 0)
                 }
                 check(position == plainSize) { "Decrypted video size validation failed." }
-                val restoredSize = destination.length()
+                val restoredSize = createdDestination.length()
                 check(restoredSize <= 0L || restoredSize == plainSize) {
                     "The restored video file did not finish writing correctly."
                 }
@@ -825,7 +1012,7 @@ class MainActivity : Activity() {
                 mainHandler.post {
                     dismissBusy()
                     clearPendingDecryption()
-                    val message = "Decrypted video saved as " + (destination.name ?: outputName) +
+                    val message = "Decrypted video saved as " + (createdDestination.name ?: outputName) +
                         if (deleteEncrypted) {
                             if (encryptedDeleted) ". The original encrypted file was deleted."
                             else ". Android did not allow deleting the encrypted source; it has been kept."
@@ -838,7 +1025,7 @@ class MainActivity : Activity() {
                 }
             } catch (error: Exception) {
                 reader?.close()
-                try { destination.delete() } catch (_: Exception) { }
+                try { destination?.delete() } catch (_: Exception) { }
                 mainHandler.post {
                     dismissBusy()
                     clearPendingDecryption()
@@ -1001,11 +1188,60 @@ class MainActivity : Activity() {
             keepScreenOn = true
         }
         root.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(7), dp(8), dp(8))
+            setBackgroundColor(Color.rgb(18, 15, 29))
+        }
+        val speedButton = button("1.0×")
+        val aspectButton = button("Fit")
+        val repeatButton = button("Repeat off")
+        val fullButton = button("Full screen")
+        controls.addView(speedButton, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+        controls.addView(aspectButton, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+        controls.addView(repeatButton, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+        controls.addView(fullButton, LinearLayout.LayoutParams(0, dp(48), 1f))
+        root.addView(controls, LinearLayout.LayoutParams(-1, -2))
         setContentView(root)
         try {
             val exo = ExoPlayer.Builder(this).build()
             player = exo
             view.player = exo
+            val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+            var speedIndex = 2
+            speedButton.setOnClickListener {
+                speedIndex = (speedIndex + 1) % speeds.size
+                val speed = speeds[speedIndex]
+                exo.setPlaybackSpeed(speed)
+                speedButton.text = speed.toString() + "×"
+            }
+            val resizeModes = listOf(
+                AspectRatioFrameLayout.RESIZE_MODE_FIT to "Fit",
+                AspectRatioFrameLayout.RESIZE_MODE_FILL to "Fill",
+                AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "Zoom"
+            )
+            var resizeIndex = 0
+            aspectButton.setOnClickListener {
+                resizeIndex = (resizeIndex + 1) % resizeModes.size
+                view.resizeMode = resizeModes[resizeIndex].first
+                aspectButton.text = resizeModes[resizeIndex].second
+            }
+            var repeating = false
+            repeatButton.setOnClickListener {
+                repeating = !repeating
+                exo.repeatMode = if (repeating) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+                repeatButton.text = if (repeating) "Repeat on" else "Repeat off"
+            }
+            var immersive = false
+            fullButton.setOnClickListener {
+                immersive = !immersive
+                window.decorView.systemUiVisibility = if (immersive) {
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                } else 0
+                fullButton.text = if (immersive) "Exit full" else "Full screen"
+            }
             exo.addListener(object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
                     toast("Playback error: " + (error.message ?: "Unable to decode this video."))
@@ -1030,6 +1266,7 @@ class MainActivity : Activity() {
     }
 
     private fun releasePlayback() {
+        window.decorView.systemUiVisibility = 0
         player?.release()
         player = null
         playerReader?.close()
@@ -1069,7 +1306,7 @@ class MainActivity : Activity() {
 
     private fun expectedEncryptedLength(plainSize: Long): Long {
         val chunks = ((plainSize - 1L) / PvidHeader.CHUNK_SIZE) + 1L
-        return Math.addExact(PvidHeader.HEADER_SIZE.toLong(),
+        return Math.addExact(PvidHeader.CURRENT_HEADER_SIZE.toLong(),
             Math.addExact(plainSize, Math.multiplyExact(chunks, PvidHeader.GCM_TAG_BYTES.toLong())))
     }
 
@@ -1080,12 +1317,13 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(22), dp(20), dp(22), dp(20))
             addView(ProgressBar(this@MainActivity), LinearLayout.LayoutParams(dp(34), dp(34)))
-            addView(TextView(this@MainActivity).apply {
+            busyText = TextView(this@MainActivity).apply {
                 text = message
                 textSize = 15f
                 setTextColor(Color.WHITE)
                 setPadding(dp(16), 0, 0, 0)
-            }, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            addView(busyText, LinearLayout.LayoutParams(0, -2, 1f))
         }
         busyDialog = AlertDialog.Builder(this).setView(panel).setCancelable(false).create().also { it.show() }
     }
@@ -1093,6 +1331,7 @@ class MainActivity : Activity() {
     private fun dismissBusy() {
         busyDialog?.dismiss()
         busyDialog = null
+        busyText = null
     }
 
     private fun showError(title: String, message: String) {

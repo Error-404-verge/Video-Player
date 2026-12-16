@@ -12,7 +12,7 @@ object PvidPasswordManager {
         newPassword: CharArray,
         newCredentialMode: Int
     ) {
-        require(reader.header.version == PvidHeader.VERSION) {
+        require(reader.header.version == PvidHeader.VERSION || reader.header.version == PvidHeader.V3_VERSION) {
             "This older encrypted file must be decrypted and encrypted again before changing its password type."
         }
         require(newPassword.size >= 8) { "Password must contain at least 8 characters." }

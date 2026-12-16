@@ -1,41 +1,41 @@
-# Physical-device validation checklist
+# Device validation checklist
 
-## Folder settings
-- [ ] First encryption asks for an encrypted-video folder.
-- [ ] A second encryption reuses the selected encrypted folder without asking.
-- [ ] Settings can change the encrypted-video folder.
-- [ ] First decryption asks for a decrypted-video folder independently.
-- [ ] A second decryption reuses the selected decrypted folder without asking.
-- [ ] Settings can change the decrypted-video folder.
-- [ ] Repeat with Internal shared storage and removable SD-card locations.
+Run these checks on the target Android phone and on an SD-card destination if available.
 
-## Password modes and portability
-- [ ] Encrypt one video using the saved master password.
-- [ ] Encrypt another video using only an individual password.
-- [ ] Confirm each file asks for the correct password type.
-- [ ] Copy each .pvid file to a second Android phone and open it with the same password, without transferring app data.
-- [ ] Change the locally saved master password in Settings; confirm existing files still retain their original password.
-- [ ] Change an individual .pvid password and check that media bytes remain unchanged.
-- [ ] Open a previous-beta PVID v2 master-only file.
-- [ ] Open a previous-beta PVID v2 combined-password file with both old passwords.
+## Basic security and portability
+- [ ] Encrypt a downloaded MP4 with a master password.
+- [ ] Copy the .pvid to another device with the app installed and unlock with the same password.
+- [ ] Confirm a wrong password is rejected.
+- [ ] Confirm playback does not create a full plaintext video file.
+- [ ] Change a v4 file password and confirm the new password works while the old one no longer works.
 
-## Encryption/decryption and deletion
-- [ ] Encrypt a sample MP4 and compare the original size/content before and after.
-- [ ] Keep the original unencrypted source when the delete checkbox is off.
-- [ ] Request source deletion and confirm it happens only after successful encryption.
-- [ ] Decrypt a PVID file and verify the restored bytes match the original.
-- [ ] Keep the encrypted original when the delete checkbox is off.
-- [ ] Request encrypted-source deletion and confirm it happens only after successful decryption.
-- [ ] Test a provider that refuses deletion; verify output is retained and source is not falsely reported as deleted.
-- [ ] Test interrupted import/decryption, low storage, SD removal, and write denial. Partial destination files should be removed where provider permits.
+## Batch encryption and private filenames
+- [ ] Select at least three videos in one picker session.
+- [ ] Confirm encrypted output names are sequential, e.g. 1.pvid, 2.pvid, 3.pvid.
+- [ ] Check that an original filename does not appear in the encrypted filenames or unencrypted header metadata.
+- [ ] Confirm one batch password unlocks every file in the batch.
+- [ ] Enable delete-original and confirm each source is deleted only after its encrypted output succeeds.
+- [ ] Force one source failure and confirm already-completed outputs remain and later sources are retained.
 
-## Playback and codecs
-- [ ] MP4/H.264 with AAC audio.
-- [ ] MP4/HEVC where device decoder supports it.
-- [ ] MKV and WebM where supported by Media3/device decoders.
-- [ ] Seek near start, middle, and end of large videos.
-- [ ] Test wrong passwords and tampered chunks.
+## Batch decryption and name restoration
+- [ ] Select multiple .pvid files in one picker session.
+- [ ] Enter different individual passwords for different files.
+- [ ] Confirm each original filename and extension is restored for PVID v4 files.
+- [ ] Confirm v2/v3 files still open and use their filename fallback.
+- [ ] Confirm each encrypted source is deleted only after its restored output succeeds.
+- [ ] Cancel a password prompt and confirm no batch outputs are written.
 
-## Battery
-- [ ] Confirm no background service remains after leaving the app.
-- [ ] Measure encryption/decryption and continuous playback battery use on the AI+ Nova 2 Power.
+## Player
+- [ ] Test seek, play/pause, and buffering on short and large files.
+- [ ] Cycle playback speed through all choices.
+- [ ] Test Fit, Fill, and Zoom without cropping controls permanently.
+- [ ] Test Repeat on/off.
+- [ ] Test immersive mode and confirm system bars return when closing the player.
+- [ ] Test embedded audio/subtitle codecs supported by Android's Media3 extractors.
+
+## Storage, reliability, and battery
+- [ ] Set independent encrypted and decrypted folders.
+- [ ] Test internal shared storage and SD-card folders.
+- [ ] Test providers that deny source deletion and confirm originals remain.
+- [ ] Test very large files and confirm no full plaintext staging copy is produced.
+- [ ] Monitor battery and temperature during extended encryption, decryption, and playback.

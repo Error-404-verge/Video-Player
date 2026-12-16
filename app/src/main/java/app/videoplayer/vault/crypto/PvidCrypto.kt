@@ -43,7 +43,7 @@ internal object PvidCrypto {
         }
     }
 
-    fun deriveWrappingKey(password: CharArray, salt: ByteArray, fileId: ByteArray): ByteArray {
+    fun deriveWrappingKey(password: CharArray, salt: ByteArray, fileId: ByteArray, formatVersion: Int = PvidHeader.V3_VERSION): ByteArray {
         require(fileId.size == 16)
         val passwordKey = derivePasswordKey(password, salt)
         return try {
@@ -53,7 +53,7 @@ internal object PvidCrypto {
             try {
                 val expand = Mac.getInstance("HmacSHA256")
                 expand.init(SecretKeySpec(prk, "HmacSHA256"))
-                expand.update("PVID/DEK-WRAP/v3".toByteArray(StandardCharsets.UTF_8))
+                expand.update("PVID/DEK-WRAP/v$formatVersion".toByteArray(StandardCharsets.UTF_8))
                 expand.update(0x01.toByte())
                 expand.doFinal().copyOf(KEY_BYTES)
             } finally { Arrays.fill(prk, 0) }
