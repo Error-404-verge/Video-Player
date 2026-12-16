@@ -10,9 +10,9 @@ internal data class PvidKeySlot(
     val wrappedDek: ByteArray
 ) {
     fun toBytes(): ByteArray {
-        require(nonce.size == NONCE_SIZE)
-        require(wrappedDek.size == WRAPPED_KEY_SIZE)
-        return ByteBuffer.allocate(SLOT_SIZE).order(ByteOrder.BIG_ENDIAN)
+        require(nonce.size == PvidHeader.NONCE_SIZE)
+        require(wrappedDek.size == PvidHeader.WRAPPED_KEY_SIZE)
+        return ByteBuffer.allocate(PvidHeader.SLOT_SIZE).order(ByteOrder.BIG_ENDIAN)
             .putInt(generation)
             .putInt(mode)
             .put(nonce)
@@ -21,15 +21,19 @@ internal data class PvidKeySlot(
     }
 
     companion object {
-        fun empty() = PvidKeySlot(0, MODE_VAULT, ByteArray(NONCE_SIZE), ByteArray(WRAPPED_KEY_SIZE))
+        fun empty() = PvidKeySlot(
+            0, PvidHeader.MODE_VAULT,
+            ByteArray(PvidHeader.NONCE_SIZE),
+            ByteArray(PvidHeader.WRAPPED_KEY_SIZE)
+        )
 
         fun fromBytes(bytes: ByteArray): PvidKeySlot {
-            require(bytes.size == SLOT_SIZE)
+            require(bytes.size == PvidHeader.SLOT_SIZE)
             val input = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
             val generation = input.int
             val mode = input.int
-            val nonce = ByteArray(NONCE_SIZE).also(input::get)
-            val wrapped = ByteArray(WRAPPED_KEY_SIZE).also(input::get)
+            val nonce = ByteArray(PvidHeader.NONCE_SIZE).also(input::get)
+            val wrapped = ByteArray(PvidHeader.WRAPPED_KEY_SIZE).also(input::get)
             return PvidKeySlot(generation, mode, nonce, wrapped)
         }
     }
