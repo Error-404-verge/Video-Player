@@ -98,7 +98,7 @@ class MainActivity : Activity() {
             clipToPadding = false
             setPadding(0, dp(4), 0, dp(20))
         }
-        scroll.addView(body, ScrollView.LayoutParams(-1, -2))
+        scroll.addView(body, android.widget.FrameLayout.LayoutParams(-1, -2))
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         return Screen(root, body)
     }
@@ -122,7 +122,7 @@ class MainActivity : Activity() {
         EditText(this).apply {
             this.hint = hint
             textSize = 16f
-            singleLine = true
+            setSingleLine(true)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.rgb(150, 143, 166))
             inputType = if (password) {
