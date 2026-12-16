@@ -1,0 +1,118 @@
+package app.videoplayer.vault.crypto
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+internal data class PvidKeySlot(
+    val generation: Int,
+    val mode: Int,
+    val nonce: ByteArray,
+    val wrappedDek: ByteArray
+) {
+    fun toBytes(): ByteArray {
+        require(nonce.size == NONCE_SIZE)
+        require(wrappedDek.size == WRAPPED_KEY_SIZE)
+        return ByteBuffer.allocate(SLOT_SIZE).order(ByteOrder.BIG_ENDIAN)
+            .putInt(generation)
+            .putInt(mode)
+            .put(nonce)
+            .put(wrappedDek)
+            .array()
+    }
+
+    companion object {
+        fun empty() = PvidKeySlot(0, MODE_VAULT, ByteArray(NONCE_SIZE), ByteArray(WRAPPED_KEY_SIZE))
+
+        fun fromBytes(bytes: ByteArray): PvidKeySlot {
+            require(bytes.size == SLOT_SIZE)
+            val input = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+            val generation = input.int
+            val mode = input.int
+            val nonce = ByteArray(NONCE_SIZE).also(input::get)
+            val wrapped = ByteArray(WRAPPED_KEY_SIZE).also(input::get)
+            return PvidKeySlot(generation, mode, nonce, wrapped)
+        }
+    }
+}
+
+internal data class PvidHeader(
+    val plaintextSize: Long,
+    val fileId: ByteArray,
+    val passwordSalt: ByteArray,
+    val noncePrefix: ByteArray,
+    val slots: List<PvidKeySlot>
+) {
+    fun coreBytes(): ByteArray =
+        ByteBuffer.allocate(CORE_SIZE).order(ByteOrder.BIG_ENDIAN)
+            .put(MAGIC)
+            .putInt(VERSION)
+            .putInt(CHUNK_SIZE)
+            .putLong(plaintextSize)
+            .put(fileId)
+            .put(passwordSalt)
+            .put(noncePrefix)
+            .array()
+
+    fun serialize(): ByteArray {
+        require(slots.size == SLOT_COUNT)
+        val output = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
+        output.put(coreBytes())
+        slots.forEach { output.put(it.toBytes()) }
+        while (output.hasRemaining()) output.put(0)
+        return output.array()
+    }
+
+    fun chunkNonce(index: Int): ByteArray =
+        ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN).put(noncePrefix).putInt(index).array()
+
+    fun wrapAad(slot: PvidKeySlot): ByteArray =
+        coreBytes() + ByteBuffer.allocate(8).putInt(slot.generation).putInt(slot.mode).array()
+
+    fun chunkAad(index: Int, length: Int): ByteArray =
+        coreBytes() + ByteBuffer.allocate(8).putInt(index).putInt(length).array()
+
+    fun chunkCount(): Long =
+        if (plaintextSize == 0L) 0L else ((plaintextSize - 1L) / CHUNK_SIZE) + 1L
+
+    fun expectedFileLength(): Long {
+        val count = chunkCount()
+        return Math.addExact(
+            HEADER_SIZE.toLong(),
+            Math.addExact(plaintextSize, Math.multiplyExact(count, GCM_TAG_BYTES.toLong()))
+        )
+    }
+
+    companion object {
+        const val HEADER_SIZE = 256
+        const val CORE_SIZE = 64
+        const val SLOT_SIZE = 68
+        const val SLOT_COUNT = 2
+        const val CHUNK_SIZE = 1024 * 1024
+        const val GCM_TAG_BYTES = 16
+        const val NONCE_SIZE = 12
+        const val WRAPPED_KEY_SIZE = 48
+        const val MODE_VAULT = 0
+        const val MODE_INDIVIDUAL = 1
+        const val VERSION = 1
+        val MAGIC = "PVID0001".toByteArray(Charsets.US_ASCII)
+
+        fun fromBytes(bytes: ByteArray): PvidHeader {
+            require(bytes.size == HEADER_SIZE) { "Invalid PVID header length." }
+            val input = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+            val magic = ByteArray(MAGIC.size).also(input::get)
+            require(magic.contentEquals(MAGIC)) { "Not a PVID file." }
+            require(input.int == VERSION) { "Unsupported PVID version." }
+            require(input.int == CHUNK_SIZE) { "Unsupported PVID chunk size." }
+            val size = input.long
+            require(size >= 0L) { "Invalid media size." }
+            val fileId = ByteArray(16).also(input::get)
+            val salt = ByteArray(16).also(input::get)
+            val noncePrefix = ByteArray(8).also(input::get)
+            val slots = List(SLOT_COUNT) {
+                PvidKeySlot.fromBytes(ByteArray(SLOT_SIZE).also(input::get))
+            }
+            require(slots.any { it.generation > 0 }) { "No usable key envelope." }
+            return PvidHeader(size, fileId, salt, noncePrefix, slots)
+        }
+    }
+}
