@@ -1,53 +1,46 @@
 # Private Video Vault
 
-An offline-first Android application for importing downloaded videos, encrypting them into portable `.pvid` files, and playing them only through the built-in player.
+Private Video Vault is an offline-first Android app for encrypting downloaded videos and playing them inside its own protected player.
 
-## Current implementation stage
+## Included in this build
 
-The repository now contains the Android project shell and the first PVID v1 encryption foundation.
+- First-run master-password setup and subsequent vault unlock.
+- Android Storage Access Framework import for downloaded videos. The app reads the selected document stream and writes encrypted PVID data directly; it does not make a plaintext staging copy.
+- Optional, separate password for each video. A separately protected video requires both an unlocked vault and its individual password.
+- Encrypted library metadata. Video names, sizes, IDs and password flags are stored in an authenticated encrypted index.
+- In-app video library with play, per-video password change/removal, and delete actions.
+- Media3 playback through a custom random-access DataSource. Requested chunks are authenticated and decrypted in memory; the full video is never written back as a plaintext file.
+- Master-password change and video-password change without re-encrypting video media.
+- Android secure-window flag while the vault is open to block ordinary screenshots and screen recording APIs that respect FLAG_SECURE.
+- No background service, polling, wake lock, analytics, network access, or periodic battery use.
 
-- Native Android / Kotlin, minimum Android 8.0 (API 26), target SDK 36.
-- Media3 ExoPlayer 1.11.1 for the planned in-app playback engine.
-- AES-256-GCM authenticated encryption in independent 1 MiB chunks.
-- Argon2id (64 MiB, 3 passes, 1 lane) for password-derived keys.
-- A random per-video data-encryption key (DEK).
-- A vault root key wrapped by the master password.
-- Optional individual video password combined with the vault root key.
-- Two redundant DEK envelope slots so password changes can be committed safely.
-- Changing an individual video password re-wraps the DEK; media chunks are not re-encrypted.
-- Changing the master password re-wraps the vault root key; video data is not rewritten.
-- Unit tests cover random-range reads, password enforcement, video-password rotation, and master-password rotation.
+## Encryption design
 
-## PVID v1 layout
+- AES-256-GCM in independently authenticated 1 MiB chunks.
+- Argon2id password derivation (64 MiB, 3 iterations, 1 lane).
+- A random data-encryption key for each video.
+- A random vault root key protected by the master password.
+- Optional per-video password combined with the vault root key.
+- Two redundant key-envelope slots so a video password can be rotated without rewriting media.
+- An encrypted metadata index, protected with a domain-separated key derived from the vault root key.
+- The one-chunk reader cache is cleared when the player closes.
 
-The file begins with a 256-byte header. Its authenticated core records the version, 1 MiB chunk size, plaintext length, random file identifier, per-file KDF salt, and nonce prefix. Two 68-byte key-envelope slots follow inside the header. Media starts at byte 256.
-
-Each media chunk is encrypted with AES-256-GCM. The 12-byte nonce is an 8-byte random per-file prefix followed by a 32-bit chunk index. The chunk index and plaintext chunk length are authenticated as additional data. This permits random access while authenticating each chunk independently.
-
-PVID v1 uses a fixed Argon2id profile. Playback does not run Argon2id: the password is checked when the video is opened, then the DEK is held only for the active reader session. The reader caches at most one decrypted 1 MiB chunk and clears it on close.
-
-## Battery-conscious design
-
-- No background service, polling, wake lock, or periodic task.
-- Import/encryption will run only in a user-started foreground operation.
-- Password KDF runs only during vault/video unlock or password changes.
-- Password changes do not rewrite media data.
-- Playback will use Android's hardware decoding through Media3 where supported.
-- The encrypted reader keeps a one-chunk cache rather than preloading the file.
+PVID files are stored in the app's private internal storage. The app requests only the chosen document through Android's file picker; it does not request broad storage access.
 
 ## Build
 
-Open this repository in Android Studio, or run the GitHub Actions workflow. The workflow builds a debug APK and runs local unit tests.
+The GitHub Actions workflow runs unit tests and creates a debug APK:
 
-## Important security note
+`gradle testDebugUnitTest assembleDebug --no-daemon`
 
-PVID protects video files at rest. During playback, requested chunks are decrypted in process memory for the media decoder. Android secure-window flags can block ordinary screenshots and most screen-capture paths, but cannot stop recording with another camera. The app has no password backdoor; loss of the master password and any separately required individual password (or a future explicit recovery key) means the corresponding data cannot be recovered.
+## Important limitations
 
-## Roadmap
+- This is an initial complete local-use app build, not a Play Store release. It still needs real-device testing across different video containers/codecs and large-file providers.
+- A master password and any required individual video password cannot currently be recovered if forgotten. Keep them safe.
+- Removing the app or clearing its data deletes the app-private vault unless you first make a copy of the encrypted PVID files by a future export/backup feature.
+- FLAG_SECURE cannot prevent someone filming the screen with another device or bypasses by a modified operating system.
+- The app does not claim to provide hardware-backed biometric authentication.
 
-1. Complete and validate PVID v1 core (current stage).
-2. Import workflow using Android's Storage Access Framework.
-3. Vault setup / master-password screen and library database.
-4. Media3 custom DataSource and protected player.
-5. Password management screens and recovery-key workflow.
-6. Portable export/import, migration tests, and performance testing on physical Android devices.
+## Battery behaviour
+
+There is no continuous service. CPU use occurs only during an import, password derivation, or playback. During playback the app decrypts only the chunks requested by Media3 and uses Android's normal media decoder.

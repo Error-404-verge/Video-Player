@@ -27,25 +27,40 @@ object PvidContainer {
     ) {
         require(source.isFile) { "Source video does not exist." }
         require(source.absoluteFile != destination.absoluteFile) { "Source and destination must differ." }
+        FileInputStream(source).use { input ->
+            encryptStream(input, source.length(), destination, vaultRootKey, individualPassword)
+        }
+    }
+
+    /**
+     * Encrypts a known-length stream directly into a PVID file. This is used
+     * for SAF imports so the app does not need to create a plaintext staging copy.
+     * The caller owns and closes the input stream.
+     */
+    @JvmStatic
+    fun encryptStream(
+        input: InputStream,
+        plaintextSize: Long,
+        destination: File,
+        vaultRootKey: ByteArray,
+        individualPassword: CharArray? = null
+    ) {
+        require(plaintextSize >= 0L) { "Invalid source length." }
         require(vaultRootKey.size == 32) { "Invalid vault key." }
 
         val parent = destination.absoluteFile.parentFile
             ?: throw IllegalArgumentException("Destination has no parent directory.")
         check(parent.exists() || parent.mkdirs()) { "Unable to create destination directory." }
         val part = File.createTempFile(destination.name, ".part", parent)
-        val length = source.length()
-        val (header, dek) = createHeader(length, vaultRootKey, individualPassword)
+        val (header, dek) = createHeader(plaintextSize, vaultRootKey, individualPassword)
 
         try {
-            FileInputStream(source).use { input ->
-                FileOutputStream(part).use { rawOutput ->
-                    val output = BufferedOutputStream(rawOutput, 128 * 1024)
-                    output.write(header.serialize())
-                    encryptChunks(input, output, length, header, dek)
-                    output.flush()
-                    // Sync while the underlying descriptor is still open.
-                    rawOutput.fd.sync()
-                }
+            FileOutputStream(part).use { rawOutput ->
+                val output = BufferedOutputStream(rawOutput, 128 * 1024)
+                output.write(header.serialize())
+                encryptChunks(input, output, plaintextSize, header, dek)
+                output.flush()
+                rawOutput.fd.sync()
             }
             check(part.length() == header.expectedFileLength()) { "Encrypted file length check failed." }
             try {
@@ -64,13 +79,6 @@ object PvidContainer {
             Arrays.fill(dek, 0)
         }
     }
-
-    @JvmStatic
-    fun open(
-        file: File,
-        vaultRootKey: ByteArray,
-        individualPassword: CharArray? = null
-    ): PvidReader = PvidReader(file, vaultRootKey, individualPassword)
 
     private fun createHeader(
         size: Long,
