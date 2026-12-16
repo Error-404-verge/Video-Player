@@ -1,26 +1,34 @@
-# App flow and validation notes
+# Portable file implementation
 
-## Vault setup and access
-1. On first launch, set a master password (minimum eight characters).
-2. Later launches unlock the random vault root key with that password.
-3. The library index is authenticated-encrypted and is only read after vault unlock.
+## Import and destination
+1. The user selects a source video with Android's Storage Access Framework.
+2. The app obtains its stream and known size.
+3. The user enters a portable master password and optionally a second video password.
+4. Android's folder picker is opened. The user selects an Internal storage or SD-card directory.
+5. The app creates a standalone .pvid document and streams encrypted chunks directly into that document. No plaintext staging file or app-private permanent copy is created.
 
-## Import
-1. Choose a downloaded video using Android's system document picker.
-2. Optionally assign a separate password to that video.
-3. The selected content stream is encrypted directly into the app-private PVID store.
-4. The original file in Downloads is not modified or deleted.
+## Portable key envelope
+- PVID v2 stores its random per-file salt, file ID, nonce prefix, plaintext size, and two key-envelope slots in the file header.
+- The random data-encryption key is wrapped with a key derived from the portable master password and per-file salt using Argon2id, then HKDF-SHA256.
+- If the user enables a separate video password, it is combined with the master password in the KDF input. Both are required to unwrap the data key.
+- No Android Keystore secret, random app-private root key, account, or original-device identifier is needed.
+- A second phone can derive the same key by using the same file and credentials.
 
 ## Playback
-1. Open the vault and select Play.
-2. Videos with an individual password ask for it before playback.
-3. Media3 reads through the PVID DataSource. Random-access reads decrypt and authenticate only the required 1 MiB chunks in memory.
-4. Closing the player releases the reader and clears its key and chunk cache.
+1. The user selects a .pvid file through the document picker.
+2. The app reads and validates its header and requests required passwords.
+3. Media3 reads the file through a seekable descriptor.
+4. Only required 1 MiB chunks are authenticated with AES-256-GCM and decrypted in memory.
+5. Closing the player clears the cached plaintext chunk and data key.
+6. No decrypted video copy is written to storage.
 
 ## Password rotation
-- Master-password rotation re-wraps the vault root key.
-- Individual video-password rotation re-wraps that video's data key in the redundant PVID header slots.
-- Neither operation rewrites encrypted media chunks.
+- The user selects a file and enters its current credentials.
+- The app derives the new envelope, writes it to the inactive header slot, syncs, then clears the older slot.
+- The media chunk area is unchanged. Password changes apply to that one file; duplicated copies are not modified.
 
-## On-device validation still required
-Test imports from Downloads and Files, MP4/H.264, MP4/HEVC, MKV, WebM, seeking, audio tracks, large files, wrong passwords, password removal, abrupt process termination during import, and low-storage conditions on physical Android 16 devices.
+## Storage and recovery
+- Import uses Android's folder picker, so the user chooses internal shared storage or a removable SD-card directory.
+- The original source file is not removed.
+- The .pvid is a complete self-contained file; no sidecar or library database is required.
+- Passwords cannot be recovered if forgotten.

@@ -13,10 +13,11 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Cryptographic primitives for PVID v1.
+ * Portable PVID v2 cryptographic primitives.
  *
- * Argon2id runs only when a password is created/verified/changed. Playback
- * uses the already-unwrapped DEK and AES-GCM chunk operations.
+ * The per-file data key is wrapped using a password-derived key. No Android
+ * Keystore key, app-private vault key, account, or device identifier is used.
+ * Argon2id runs only on import/unlock/password change, never per media chunk.
  */
 internal object PvidCrypto {
     private const val KEY_BYTES = 32
@@ -31,7 +32,6 @@ internal object PvidCrypto {
     fun derivePasswordKey(password: CharArray, salt: ByteArray): ByteArray {
         require(password.isNotEmpty()) { "Password must not be empty." }
         require(salt.size >= 16) { "KDF salt must be at least 16 bytes." }
-
         val encoded = StandardCharsets.UTF_8.newEncoder().encode(CharBuffer.wrap(password))
         val passwordBytes = ByteArray(encoded.remaining())
         encoded.get(passwordBytes)
@@ -43,10 +43,10 @@ internal object PvidCrypto {
                 .withParallelism(ARGON_PARALLELISM)
                 .withSalt(salt)
                 .build()
-
-            val output = ByteArray(KEY_BYTES)
-            Argon2BytesGenerator().apply { init(parameters) }.generateBytes(passwordBytes, output)
-            return output
+            return ByteArray(KEY_BYTES).also { output ->
+                Argon2BytesGenerator().apply { init(parameters) }
+                    .generateBytes(passwordBytes, output)
+            }
         } finally {
             Arrays.fill(passwordBytes, 0)
             if (encoded.hasArray()) Arrays.fill(encoded.array(), 0)
@@ -54,56 +54,58 @@ internal object PvidCrypto {
     }
 
     /**
-     * HKDF-SHA256 combines the vault root with an optional per-video password
-     * key. Individual-password videos therefore require both factors.
+     * One Argon2id operation protects the file. A NUL separator and a
+     * format-specific prefix make the optional second password unambiguous.
      */
-    fun deriveWrappingKey(
-        vaultRootKey: ByteArray,
-        individualPasswordKey: ByteArray?,
+    fun derivePortableWrappingKey(
+        masterPassword: CharArray,
+        individualPassword: CharArray?,
+        salt: ByteArray,
         fileId: ByteArray
     ): ByteArray {
-        require(vaultRootKey.size == KEY_BYTES)
+        require(masterPassword.size >= 8) { "Master password must contain at least 8 characters." }
         require(fileId.size == 16)
-        val ikm = if (individualPasswordKey == null) {
-            vaultRootKey.copyOf()
-        } else {
-            vaultRootKey + individualPasswordKey
+        val prefix = "PVID/PORTABLE/v2".toCharArray()
+        val combined = CharArray(prefix.size + masterPassword.size +
+            (if (individualPassword == null) 0 else 1 + individualPassword.size))
+        var offset = 0
+        prefix.copyInto(combined, offset); offset += prefix.size
+        masterPassword.copyInto(combined, offset); offset += masterPassword.size
+        if (individualPassword != null) {
+            combined[offset++] = '\u0000'
+            individualPassword.copyInto(combined, offset)
         }
-
-        val extract = Mac.getInstance("HmacSHA256")
-        extract.init(SecretKeySpec(fileId, "HmacSHA256"))
-        val prk = extract.doFinal(ikm)
-        Arrays.fill(ikm, 0)
-
-        return try {
-            val expand = Mac.getInstance("HmacSHA256")
-            expand.init(SecretKeySpec(prk, "HmacSHA256"))
-            expand.update("PVID/DEK-WRAP/v1".toByteArray(StandardCharsets.UTF_8))
-            expand.update(0x01.toByte())
-            expand.doFinal().copyOf(KEY_BYTES)
+        val passwordKey = try {
+            derivePasswordKey(combined, salt)
         } finally {
-            Arrays.fill(prk, 0)
+            Arrays.fill(combined, '\u0000')
+        }
+        return try {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(fileId, "HmacSHA256"))
+            val prk = mac.doFinal(passwordKey)
+            try {
+                val expand = Mac.getInstance("HmacSHA256")
+                expand.init(SecretKeySpec(prk, "HmacSHA256"))
+                expand.update("PVID/DEK-WRAP/v2".toByteArray(StandardCharsets.UTF_8))
+                expand.update(0x01.toByte())
+                expand.doFinal().copyOf(KEY_BYTES)
+            } finally {
+                Arrays.fill(prk, 0)
+            }
+        } finally {
+            Arrays.fill(passwordKey, 0)
         }
     }
 
-    fun encryptGcm(
-        key: ByteArray,
-        nonce: ByteArray,
-        aad: ByteArray,
-        plaintext: ByteArray
-    ): ByteArray {
+    fun encryptGcm(key: ByteArray, nonce: ByteArray, aad: ByteArray, plaintext: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
         cipher.updateAAD(aad)
         return cipher.doFinal(plaintext)
     }
 
-    fun decryptGcm(
-        key: ByteArray,
-        nonce: ByteArray,
-        aad: ByteArray,
-        ciphertextAndTag: ByteArray
-    ): ByteArray {
+    fun decryptGcm(key: ByteArray, nonce: ByteArray, aad: ByteArray, ciphertextAndTag: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
         cipher.updateAAD(aad)

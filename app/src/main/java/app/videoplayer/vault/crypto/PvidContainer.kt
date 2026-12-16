@@ -1,103 +1,90 @@
 package app.videoplayer.vault.crypto
 
+import android.os.ParcelFileDescriptor
 import java.io.BufferedOutputStream
+import java.io.Closeable
+import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.GeneralSecurityException
 import java.util.Arrays
 
-/**
- * PVID v1 encrypted container.
- *
- * Media is encrypted in independently authenticated 1 MiB AES-GCM chunks.
- * Two key-envelope slots allow password rotation without rewriting media.
- */
+/** A self-contained portable encrypted video. No device-local key is required. */
+data class PvidFileInfo(val plaintextSize: Long, val hasIndividualPassword: Boolean)
+
 object PvidContainer {
     @JvmStatic
     fun encryptFile(
         source: File,
         destination: File,
-        vaultRootKey: ByteArray,
+        masterPassword: CharArray,
         individualPassword: CharArray? = null
     ) {
         require(source.isFile) { "Source video does not exist." }
         require(source.absoluteFile != destination.absoluteFile) { "Source and destination must differ." }
-        FileInputStream(source).use { input ->
-            encryptStream(input, source.length(), destination, vaultRootKey, individualPassword)
+        FileInputStream(source).use {
+            encryptStream(it, source.length(), destination, masterPassword, individualPassword)
         }
     }
 
-    /**
-     * Encrypts a known-length stream directly into a PVID file. This is used
-     * for SAF imports so the app does not need to create a plaintext staging copy.
-     * The caller owns and closes the input stream.
-     */
+    /** Atomic File-based export, also used by crypto tests. */
     @JvmStatic
     fun encryptStream(
         input: InputStream,
         plaintextSize: Long,
         destination: File,
-        vaultRootKey: ByteArray,
+        masterPassword: CharArray,
         individualPassword: CharArray? = null
     ) {
         require(plaintextSize >= 0L) { "Invalid source length." }
-        require(vaultRootKey.size == 32) { "Invalid vault key." }
-
-        val parent = destination.absoluteFile.parentFile
-            ?: throw IllegalArgumentException("Destination has no parent directory.")
+        val parent = destination.absoluteFile.parentFile ?: error("Destination has no parent directory.")
         check(parent.exists() || parent.mkdirs()) { "Unable to create destination directory." }
         val part = File.createTempFile(destination.name, ".part", parent)
-        val (header, dek) = createHeader(plaintextSize, vaultRootKey, individualPassword)
-
         try {
-            FileOutputStream(part).use { rawOutput ->
-                val output = BufferedOutputStream(rawOutput, 128 * 1024)
-                output.write(header.serialize())
-                encryptChunks(input, output, plaintextSize, header, dek)
-                output.flush()
-                rawOutput.fd.sync()
+            FileOutputStream(part).use { raw ->
+                encryptStream(input, plaintextSize, raw, masterPassword, individualPassword)
+                raw.fd.sync()
             }
-            check(part.length() == header.expectedFileLength()) { "Encrypted file length check failed." }
+            check(part.length() == expectedEncryptedLength(plaintextSize)) { "Encrypted file length check failed." }
             try {
-                Files.move(
-                    part.toPath(), destination.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING
-                )
+                Files.move(part.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } catch (_: Exception) {
                 Files.move(part.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
         } catch (error: Exception) {
             part.delete()
             throw error
-        } finally {
-            Arrays.fill(dek, 0)
         }
     }
 
+    /**
+     * Writes the encrypted container directly to the caller's destination stream.
+     * This is the SAF path: the source plaintext is never staged in app storage.
+     * The caller owns both input and output streams.
+     */
     @JvmStatic
-    fun open(
-        file: File,
-        vaultRootKey: ByteArray,
+    fun encryptStream(
+        input: InputStream,
+        plaintextSize: Long,
+        output: OutputStream,
+        masterPassword: CharArray,
         individualPassword: CharArray? = null
-    ): PvidReader = PvidReader(file, vaultRootKey, individualPassword)
+    ) {
+        require(plaintextSize > 0L) { "The selected video is empty or has an unknown length." }
+        require(masterPassword.size >= 8) { "Master password must contain at least 8 characters." }
+        val chunkCount = ((plaintextSize - 1L) / PvidHeader.CHUNK_SIZE) + 1L
+        require(chunkCount <= Int.MAX_VALUE.toLong()) { "Video is too large for PVID v2." }
 
-    private fun createHeader(
-        size: Long,
-        vaultRootKey: ByteArray,
-        individualPassword: CharArray?
-    ): Pair<PvidHeader, ByteArray> {
-        require(size >= 0L)
-        val chunkCount = if (size == 0L) 0L else ((size - 1L) / PvidHeader.CHUNK_SIZE) + 1L
-        require(chunkCount <= Int.MAX_VALUE.toLong()) { "Video is too large for PVID v1." }
-
-        val baseHeader = PvidHeader(
-            plaintextSize = size,
+        val base = PvidHeader(
+            plaintextSize = plaintextSize,
             fileId = PvidCrypto.randomBytes(16),
             passwordSalt = PvidCrypto.randomBytes(16),
             noncePrefix = PvidCrypto.randomBytes(8),
@@ -105,45 +92,55 @@ object PvidContainer {
         )
         val dek = PvidCrypto.randomBytes(32)
         try {
-            val slot = createSlot(baseHeader, dek, vaultRootKey, individualPassword, generation = 1)
-            return baseHeader.copy(slots = listOf(slot, PvidKeySlot.empty())) to dek
-        } catch (error: Exception) {
+            val slot = createSlot(base, dek, masterPassword, individualPassword, 1)
+            val header = base.copy(slots = listOf(slot, PvidKeySlot.empty()))
+            val buffered = BufferedOutputStream(output, 128 * 1024)
+            buffered.write(header.serialize())
+            encryptChunks(input, buffered, plaintextSize, header, dek)
+            buffered.flush()
+        } finally {
             Arrays.fill(dek, 0)
-            throw error
         }
+    }
+
+    @JvmStatic
+    fun open(file: File, masterPassword: CharArray, individualPassword: CharArray? = null): PvidReader =
+        PvidReader(FilePvidAccess(file), masterPassword, individualPassword)
+
+    @JvmStatic
+    fun open(descriptor: ParcelFileDescriptor, masterPassword: CharArray, individualPassword: CharArray? = null): PvidReader =
+        PvidReader(DescriptorPvidAccess(descriptor), masterPassword, individualPassword)
+
+    @JvmStatic
+    fun inspect(input: InputStream): PvidFileInfo {
+        val raw = ByteArray(PvidHeader.HEADER_SIZE)
+        readFully(input, raw, raw.size)
+        val header = PvidHeader.fromBytes(raw)
+        val active = header.slots.filter { it.generation > 0 }.maxByOrNull { it.generation }
+            ?: throw SecurityException("No password envelope is present.")
+        return PvidFileInfo(header.plaintextSize, active.mode == PvidHeader.MODE_INDIVIDUAL)
     }
 
     internal fun createSlot(
         header: PvidHeader,
         dek: ByteArray,
-        vaultRootKey: ByteArray,
+        masterPassword: CharArray,
         individualPassword: CharArray?,
         generation: Int
     ): PvidKeySlot {
-        val mode = if (individualPassword == null) {
-            PvidHeader.MODE_VAULT
-        } else {
-            PvidHeader.MODE_INDIVIDUAL
-        }
+        val mode = if (individualPassword == null) PvidHeader.MODE_MASTER else PvidHeader.MODE_INDIVIDUAL
         val slot = PvidKeySlot(
-            generation,
-            mode,
+            generation, mode,
             PvidCrypto.randomBytes(PvidHeader.NONCE_SIZE),
             ByteArray(PvidHeader.WRAPPED_KEY_SIZE)
         )
-        val passwordKey = individualPassword?.let {
-            PvidCrypto.derivePasswordKey(it, header.passwordSalt)
-        }
-        val wrappingKey = PvidCrypto.deriveWrappingKey(vaultRootKey, passwordKey, header.fileId)
+        val wrappingKey = PvidCrypto.derivePortableWrappingKey(
+            masterPassword, individualPassword, header.passwordSalt, header.fileId
+        )
         return try {
-            slot.copy(
-                wrappedDek = PvidCrypto.encryptGcm(
-                    wrappingKey, slot.nonce, header.wrapAad(slot), dek
-                )
-            )
+            slot.copy(wrappedDek = PvidCrypto.encryptGcm(wrappingKey, slot.nonce, header.wrapAad(slot), dek))
         } finally {
             Arrays.fill(wrappingKey, 0)
-            passwordKey?.let { Arrays.fill(it, 0) }
         }
     }
 
@@ -163,12 +160,7 @@ object PvidContainer {
                 readFully(input, plain, wanted)
                 val chunk = plain.copyOfRange(0, wanted)
                 val encrypted = try {
-                    PvidCrypto.encryptGcm(
-                        dek,
-                        header.chunkNonce(index),
-                        header.chunkAad(index, wanted),
-                        chunk
-                    )
+                    PvidCrypto.encryptGcm(dek, header.chunkNonce(index), header.chunkAad(index, wanted), chunk)
                 } finally {
                     Arrays.fill(chunk, 0)
                 }
@@ -188,24 +180,78 @@ object PvidContainer {
         var offset = 0
         while (offset < count) {
             val read = input.read(buffer, offset, count - offset)
-            if (read < 0) throw java.io.EOFException("Source ended before its recorded length.")
+            if (read < 0) throw EOFException("Source ended before its recorded length.")
             if (read == 0) {
                 val single = input.read()
-                if (single < 0) throw java.io.EOFException("Source ended before its recorded length.")
+                if (single < 0) throw EOFException("Source ended before its recorded length.")
                 buffer[offset++] = single.toByte()
-            } else {
-                offset += read
-            }
+            } else offset += read
         }
+    }
+
+    private fun expectedEncryptedLength(size: Long): Long {
+        val chunks = if (size == 0L) 0L else ((size - 1L) / PvidHeader.CHUNK_SIZE) + 1L
+        return Math.addExact(PvidHeader.HEADER_SIZE.toLong(),
+            Math.addExact(size, Math.multiplyExact(chunks, PvidHeader.GCM_TAG_BYTES.toLong())))
     }
 }
 
+internal interface PvidRandomAccess : Closeable {
+    val length: Long
+    fun readFully(position: Long, target: ByteArray)
+}
+
+private class FilePvidAccess(file: File) : PvidRandomAccess {
+    private val random = RandomAccessFile(file, "r")
+    override val length: Long get() = random.length()
+    @Synchronized
+    override fun readFully(position: Long, target: ByteArray) {
+        random.seek(position)
+        random.readFully(target)
+    }
+    override fun close() = random.close()
+}
+
+private class DescriptorPvidAccess(descriptor: ParcelFileDescriptor) : PvidRandomAccess {
+    private val stream = ParcelFileDescriptor.AutoCloseInputStream(descriptor)
+    private val channel: FileChannel = stream.channel
+    override val length: Long
+        get() = try { channel.size() } catch (error: Exception) {
+            throw IllegalStateException("This file provider does not support random-access playback. Copy the encrypted .pvid file to local storage or an SD card.", error)
+        }
+
+    init {
+        try {
+            channel.position(0L)
+        } catch (error: Exception) {
+            stream.close()
+            throw IllegalStateException("This storage provider does not support seeking. Copy the encrypted .pvid file to local storage or an SD card.", error)
+        }
+    }
+
+    @Synchronized
+    override fun readFully(position: Long, target: ByteArray) {
+        try {
+            channel.position(position)
+            val buffer = ByteBuffer.wrap(target)
+            while (buffer.hasRemaining()) {
+                val count = channel.read(buffer)
+                if (count < 0) throw EOFException("Encrypted file ended unexpectedly.")
+                if (count == 0) continue
+            }
+        } catch (error: Exception) {
+            throw IllegalStateException("Unable to seek in the encrypted video file.", error)
+        }
+    }
+
+    override fun close() = stream.close()
+}
+
 class PvidReader internal constructor(
-    file: File,
-    vaultRootKey: ByteArray,
+    private val access: PvidRandomAccess,
+    masterPassword: CharArray,
     individualPassword: CharArray?
 ) : AutoCloseable {
-    private val randomAccess = RandomAccessFile(file, "r")
     internal val header: PvidHeader
     private val dek: ByteArray
     internal val activeSlotIndex: Int
@@ -214,53 +260,51 @@ class PvidReader internal constructor(
     private var closed = false
 
     init {
-        require(vaultRootKey.size == 32) { "Invalid vault key." }
-        require(randomAccess.length() >= PvidHeader.HEADER_SIZE) { "File is too short." }
-        val rawHeader = ByteArray(PvidHeader.HEADER_SIZE)
-        randomAccess.seek(0)
-        randomAccess.readFully(rawHeader)
-        header = PvidHeader.fromBytes(rawHeader)
-        require(randomAccess.length() == header.expectedFileLength()) { "PVID file length is inconsistent." }
+        try {
+            require(masterPassword.size >= 8) { "Master password must contain at least 8 characters." }
+            require(access.length >= PvidHeader.HEADER_SIZE) { "File is too short." }
+            val rawHeader = ByteArray(PvidHeader.HEADER_SIZE)
+            access.readFully(0L, rawHeader)
+            header = PvidHeader.fromBytes(rawHeader)
+            require(access.length == header.expectedFileLength()) { "Encrypted file length is inconsistent." }
 
-        val candidates = header.slots.withIndex()
-            .filter { it.value.generation > 0 }
-            .sortedByDescending { it.value.generation }
-        var openedKey: ByteArray? = null
-        var openedIndex = -1
-        var sawIndividual = false
-
-        for ((index, slot) in candidates) {
-            if (slot.mode == PvidHeader.MODE_INDIVIDUAL && individualPassword == null) {
-                sawIndividual = true
-                continue
-            }
-            if (slot.mode != PvidHeader.MODE_VAULT && slot.mode != PvidHeader.MODE_INDIVIDUAL) continue
-
-            val passwordKey = if (slot.mode == PvidHeader.MODE_INDIVIDUAL) {
-                PvidCrypto.derivePasswordKey(individualPassword!!, header.passwordSalt)
-            } else null
-            val wrappingKey = PvidCrypto.deriveWrappingKey(vaultRootKey, passwordKey, header.fileId)
-            try {
-                openedKey = PvidCrypto.decryptGcm(
-                    wrappingKey, slot.nonce, header.wrapAad(slot), slot.wrappedDek
+            val candidates = header.slots.withIndex().filter { it.value.generation > 0 }
+                .sortedByDescending { it.value.generation }
+            var openedKey: ByteArray? = null
+            var openedIndex = -1
+            var sawIndividual = false
+            for ((index, slot) in candidates) {
+                if (slot.mode == PvidHeader.MODE_INDIVIDUAL && individualPassword == null) {
+                    sawIndividual = true
+                    continue
+                }
+                if (slot.mode != PvidHeader.MODE_MASTER && slot.mode != PvidHeader.MODE_INDIVIDUAL) continue
+                val wrappingKey = PvidCrypto.derivePortableWrappingKey(
+                    masterPassword,
+                    if (slot.mode == PvidHeader.MODE_INDIVIDUAL) individualPassword else null,
+                    header.passwordSalt,
+                    header.fileId
                 )
-                openedIndex = index
-                break
-            } catch (_: GeneralSecurityException) {
-                // A second slot can remain valid if power is lost during rotation.
-            } finally {
-                Arrays.fill(wrappingKey, 0)
-                passwordKey?.let { Arrays.fill(it, 0) }
+                try {
+                    openedKey = PvidCrypto.decryptGcm(wrappingKey, slot.nonce, header.wrapAad(slot), slot.wrappedDek)
+                    openedIndex = index
+                    break
+                } catch (_: GeneralSecurityException) {
+                    // Keep trying the redundant slot after an interrupted password rotation.
+                } finally {
+                    Arrays.fill(wrappingKey, 0)
+                }
             }
+            if (openedKey == null) {
+                if (sawIndividual) throw IndividualPasswordRequiredException()
+                throw SecurityException("Incorrect master/video password or damaged encrypted file.")
+            }
+            dek = openedKey
+            activeSlotIndex = openedIndex
+        } catch (error: Exception) {
+            access.close()
+            throw error
         }
-
-        if (openedKey == null) {
-            randomAccess.close()
-            if (sawIndividual) throw IndividualPasswordRequiredException()
-            throw SecurityException("Incorrect password or damaged encrypted file.")
-        }
-        dek = openedKey
-        activeSlotIndex = openedIndex
     }
 
     val plaintextSize: Long get() = header.plaintextSize
@@ -282,7 +326,6 @@ class PvidReader internal constructor(
         var targetOffset = offset
         var remaining = minOf(length.toLong(), header.plaintextSize - position).toInt()
         val requested = remaining
-
         while (remaining > 0) {
             val chunkIndex = (sourcePosition / PvidHeader.CHUNK_SIZE).toInt()
             val withinChunk = (sourcePosition % PvidHeader.CHUNK_SIZE).toInt()
@@ -302,7 +345,6 @@ class PvidReader internal constructor(
         Arrays.fill(cachedPlaintext, 0)
         cachedPlaintext = ByteArray(0)
         cachedChunkIndex = -1
-
         val plainLength = minOf(
             PvidHeader.CHUNK_SIZE.toLong(),
             header.plaintextSize - index.toLong() * PvidHeader.CHUNK_SIZE
@@ -310,14 +352,10 @@ class PvidReader internal constructor(
         val fileOffset = PvidHeader.HEADER_SIZE.toLong() +
             index.toLong() * (PvidHeader.CHUNK_SIZE + PvidHeader.GCM_TAG_BYTES)
         val encrypted = ByteArray(plainLength + PvidHeader.GCM_TAG_BYTES)
-        randomAccess.seek(fileOffset)
-        randomAccess.readFully(encrypted)
+        access.readFully(fileOffset, encrypted)
         try {
             cachedPlaintext = PvidCrypto.decryptGcm(
-                dek,
-                header.chunkNonce(index),
-                header.chunkAad(index, plainLength),
-                encrypted
+                dek, header.chunkNonce(index), header.chunkAad(index, plainLength), encrypted
             )
             cachedChunkIndex = index
         } finally {
@@ -333,11 +371,11 @@ class PvidReader internal constructor(
                 Arrays.fill(cachedPlaintext, 0)
                 cachedPlaintext = ByteArray(0)
                 cachedChunkIndex = -1
-                randomAccess.close()
+                access.close()
             }
         }
     }
 }
 
 class IndividualPasswordRequiredException :
-    SecurityException("This video also requires its individual password.")
+    SecurityException("This video also requires its separate video password.")
