@@ -482,7 +482,7 @@ class MainActivity : Activity() {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val masterValue = master.text.toString().toCharArray()
                 val videoValue = individual?.text?.toString()?.toCharArray()
-                if (masterValue.size < 8 || (info.hasIndividualPassword && videoValue.isNullOrEmpty())) {
+                if (masterValue.size < 8 || (info.hasIndividualPassword && (videoValue == null || videoValue.isEmpty()))) {
                     wipe(masterValue); wipe(videoValue)
                     toast("Enter the required passwords.")
                     return@setOnClickListener
@@ -604,7 +604,7 @@ class MainActivity : Activity() {
                 val videoOk = !changeVideo.isChecked || removeVideo.isChecked ||
                     (newVideoValue != null && newVideoValue.size >= 8 &&
                         newVideoValue.contentEquals(confirmVideo.text.toString().toCharArray()))
-                if (!masterOk || !videoOk || (info.hasIndividualPassword && oldVideoValue.isNullOrEmpty())) {
+                if (!masterOk || !videoOk || (info.hasIndividualPassword && (oldVideoValue == null || oldVideoValue.isEmpty()))) {
                     wipe(oldMasterValue); wipe(oldVideoValue); wipe(newMasterValue); wipe(newVideoValue)
                     toast("Check the current passwords and confirm all new passwords.")
                     return@setOnClickListener
