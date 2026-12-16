@@ -80,6 +80,13 @@ object PvidContainer {
         }
     }
 
+    @JvmStatic
+    fun open(
+        file: File,
+        vaultRootKey: ByteArray,
+        individualPassword: CharArray? = null
+    ): PvidReader = PvidReader(file, vaultRootKey, individualPassword)
+
     private fun createHeader(
         size: Long,
         vaultRootKey: ByteArray,
