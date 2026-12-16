@@ -1,6 +1,5 @@
 package app.videoplayer.vault.crypto
 
-import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -16,8 +15,7 @@ import java.util.Arrays
  * PVID v1 encrypted container.
  *
  * Media is encrypted in independently authenticated 1 MiB AES-GCM chunks.
- * The file has two 68-byte DEK envelope slots so password rotation can write
- * the new slot, sync it, and only then erase the old slot.
+ * Two key-envelope slots allow password rotation without rewriting media.
  */
 object PvidContainer {
     @JvmStatic
@@ -36,25 +34,23 @@ object PvidContainer {
         check(parent.exists() || parent.mkdirs()) { "Unable to create destination directory." }
         val part = File.createTempFile(destination.name, ".part", parent)
         val length = source.length()
-        val header = createHeader(length, vaultRootKey, individualPassword)
-        val dek = unwrapForWriter(header, vaultRootKey, individualPassword)
+        val (header, dek) = createHeader(length, vaultRootKey, individualPassword)
 
         try {
             FileInputStream(source).use { input ->
                 FileOutputStream(part).use { rawOutput ->
-                    BufferedOutputStream(rawOutput, 128 * 1024).use { output ->
-                        output.write(header.serialize())
-                        encryptChunks(input, output, length, header, dek)
-                        output.flush()
-                    }
+                    val output = BufferedOutputStream(rawOutput, 128 * 1024)
+                    output.write(header.serialize())
+                    encryptChunks(input, output, length, header, dek)
+                    output.flush()
+                    // Sync while the underlying descriptor is still open.
                     rawOutput.fd.sync()
                 }
             }
             check(part.length() == header.expectedFileLength()) { "Encrypted file length check failed." }
             try {
                 Files.move(
-                    part.toPath(),
-                    destination.toPath(),
+                    part.toPath(), destination.toPath(),
                     StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING
                 )
@@ -80,9 +76,12 @@ object PvidContainer {
         size: Long,
         vaultRootKey: ByteArray,
         individualPassword: CharArray?
-    ): PvidHeader {
+    ): Pair<PvidHeader, ByteArray> {
         require(size >= 0L)
-        val header = PvidHeader(
+        val chunkCount = if (size == 0L) 0L else ((size - 1L) / PvidHeader.CHUNK_SIZE) + 1L
+        require(chunkCount <= Int.MAX_VALUE.toLong()) { "Video is too large for PVID v1." }
+
+        val baseHeader = PvidHeader(
             plaintextSize = size,
             fileId = PvidCrypto.randomBytes(16),
             passwordSalt = PvidCrypto.randomBytes(16),
@@ -90,33 +89,12 @@ object PvidContainer {
             slots = listOf(PvidKeySlot.empty(), PvidKeySlot.empty())
         )
         val dek = PvidCrypto.randomBytes(32)
-        return try {
-            val slot = createSlot(
-                header, dek, vaultRootKey, individualPassword,
-                generation = 1
-            )
-            header.copy(slots = listOf(slot, PvidKeySlot.empty()))
-        } finally {
+        try {
+            val slot = createSlot(baseHeader, dek, vaultRootKey, individualPassword, generation = 1)
+            return baseHeader.copy(slots = listOf(slot, PvidKeySlot.empty())) to dek
+        } catch (error: Exception) {
             Arrays.fill(dek, 0)
-        }
-    }
-
-    private fun unwrapForWriter(
-        header: PvidHeader,
-        vaultRootKey: ByteArray,
-        individualPassword: CharArray?
-    ): ByteArray {
-        val slot = header.slots.first { it.generation > 0 }
-        val passwordKey = if (slot.mode == PvidHeader.MODE_INDIVIDUAL) {
-            requireNotNull(individualPassword)
-            PvidCrypto.derivePasswordKey(individualPassword, header.passwordSalt)
-        } else null
-        val wrappingKey = PvidCrypto.deriveWrappingKey(vaultRootKey, passwordKey, header.fileId)
-        return try {
-            PvidCrypto.decryptGcm(wrappingKey, slot.nonce, header.wrapAad(slot), slot.wrappedDek)
-        } finally {
-            Arrays.fill(wrappingKey, 0)
-            passwordKey?.let { Arrays.fill(it, 0) }
+            throw error
         }
     }
 
@@ -168,19 +146,24 @@ object PvidContainer {
             while (remaining > 0L) {
                 val wanted = minOf(plain.size.toLong(), remaining).toInt()
                 readFully(input, plain, wanted)
-                val encrypted = PvidCrypto.encryptGcm(
-                    dek,
-                    header.chunkNonce(index),
-                    header.chunkAad(index, wanted),
-                    plain.copyOfRange(0, wanted)
-                )
+                val chunk = plain.copyOfRange(0, wanted)
+                val encrypted = try {
+                    PvidCrypto.encryptGcm(
+                        dek,
+                        header.chunkNonce(index),
+                        header.chunkAad(index, wanted),
+                        chunk
+                    )
+                } finally {
+                    Arrays.fill(chunk, 0)
+                }
                 output.write(encrypted)
                 Arrays.fill(encrypted, 0)
                 Arrays.fill(plain, 0, wanted, 0.toByte())
                 remaining -= wanted.toLong()
                 index++
             }
-            check(input.read() == -1) { "Source changed while being encrypted." }
+            check(input.read() == -1) { "Source changed while it was being encrypted." }
         } finally {
             Arrays.fill(plain, 0)
         }
@@ -203,7 +186,7 @@ object PvidContainer {
 }
 
 class PvidReader internal constructor(
-    private val file: File,
+    file: File,
     vaultRootKey: ByteArray,
     individualPassword: CharArray?
 ) : AutoCloseable {
@@ -249,8 +232,7 @@ class PvidReader internal constructor(
                 openedIndex = index
                 break
             } catch (_: GeneralSecurityException) {
-                // Try the other envelope slot. This also supports safe recovery
-                // if power is lost between writing the new slot and erasing the old.
+                // A second slot can remain valid if power is lost during rotation.
             } finally {
                 Arrays.fill(wrappingKey, 0)
                 passwordKey?.let { Arrays.fill(it, 0) }
@@ -268,10 +250,15 @@ class PvidReader internal constructor(
 
     val plaintextSize: Long get() = header.plaintextSize
 
+    internal fun copyDekForRewrap(): ByteArray {
+        check(!closed) { "Reader is closed." }
+        return dek.copyOf()
+    }
+
     @Synchronized
     fun readAt(position: Long, target: ByteArray, offset: Int, length: Int): Int {
         check(!closed) { "Reader is closed." }
-        require(offset >= 0 && length >= 0 && offset + length <= target.size)
+        require(offset >= 0 && length >= 0 && length <= target.size - offset)
         require(position >= 0L)
         if (length == 0) return 0
         if (position >= header.plaintextSize) return -1
@@ -286,6 +273,7 @@ class PvidReader internal constructor(
             val withinChunk = (sourcePosition % PvidHeader.CHUNK_SIZE).toInt()
             loadChunk(chunkIndex)
             val amount = minOf(remaining, cachedPlaintext.size - withinChunk)
+            check(amount > 0) { "Invalid encrypted chunk layout." }
             System.arraycopy(cachedPlaintext, withinChunk, target, targetOffset, amount)
             sourcePosition += amount
             targetOffset += amount
@@ -297,6 +285,9 @@ class PvidReader internal constructor(
     private fun loadChunk(index: Int) {
         if (cachedChunkIndex == index) return
         Arrays.fill(cachedPlaintext, 0)
+        cachedPlaintext = ByteArray(0)
+        cachedChunkIndex = -1
+
         val plainLength = minOf(
             PvidHeader.CHUNK_SIZE.toLong(),
             header.plaintextSize - index.toLong() * PvidHeader.CHUNK_SIZE
@@ -326,6 +317,7 @@ class PvidReader internal constructor(
                 Arrays.fill(dek, 0)
                 Arrays.fill(cachedPlaintext, 0)
                 cachedPlaintext = ByteArray(0)
+                cachedChunkIndex = -1
                 randomAccess.close()
             }
         }
