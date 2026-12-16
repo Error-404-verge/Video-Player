@@ -7,7 +7,7 @@ import java.util.Arrays
 object PvidPasswordManager {
     /**
      * Re-wraps the existing DEK in the inactive header slot, syncs it, then
-     * erases the previous slot. Media chunks are not read or re-encrypted.
+     * erases previous slots. Media chunks are never read or re-encrypted.
      *
      * Pass null for newIndividualPassword to remove the per-video password
      * requirement while retaining the master-vault requirement.
@@ -24,13 +24,18 @@ object PvidPasswordManager {
             val nextGeneration = (generations.maxOrNull() ?: 0) + 1
             check(nextGeneration > 0) { "Password slot generation exhausted." }
 
-            val replacement = PvidContainer.createSlot(
-                reader.header,
-                reader.dekCopyForRewrap(),
-                vaultRootKey,
-                newIndividualPassword,
-                nextGeneration
-            )
+            val dek = reader.copyDekForRewrap()
+            val replacement = try {
+                PvidContainer.createSlot(
+                    reader.header,
+                    dek,
+                    vaultRootKey,
+                    newIndividualPassword,
+                    nextGeneration
+                )
+            } finally {
+                Arrays.fill(dek, 0)
+            }
             val targetIndex = 1 - reader.activeSlotIndex
 
             RandomAccessFile(file, "rw").use { raf ->
@@ -40,9 +45,9 @@ object PvidPasswordManager {
                 raf.write(replacement.toBytes())
                 raf.fd.sync()
 
-                // Only after the new envelope is durable do we erase every
-                // previous envelope. A crash before this point leaves the
-                // file recoverable with the old password rather than corrupt.
+                // The new envelope is durable before old envelopes are erased.
+                // If power is lost before cleanup, either credential may still
+                // open the file, but the media remains intact and authenticated.
                 for (index in reader.header.slots.indices) {
                     if (index != targetIndex) {
                         raf.seek(PvidHeader.CORE_SIZE.toLong() + index.toLong() * PvidHeader.SLOT_SIZE)
@@ -52,11 +57,5 @@ object PvidPasswordManager {
                 raf.fd.sync()
             }
         }
-    }
-
-    private fun PvidReader.dekCopyForRewrap(): ByteArray {
-        val field = PvidReader::class.java.getDeclaredField("dek")
-        field.isAccessible = true
-        return (field.get(this) as ByteArray).copyOf()
     }
 }
