@@ -17,11 +17,8 @@ internal data class PvidKeySlot(
     }
 
     companion object {
-        fun empty() = PvidKeySlot(
-            0, PvidHeader.MODE_MASTER,
-            ByteArray(PvidHeader.NONCE_SIZE),
-            ByteArray(PvidHeader.WRAPPED_KEY_SIZE)
-        )
+        fun empty() = PvidKeySlot(0, PvidHeader.MODE_MASTER,
+            ByteArray(PvidHeader.NONCE_SIZE), ByteArray(PvidHeader.WRAPPED_KEY_SIZE))
 
         fun fromBytes(bytes: ByteArray): PvidKeySlot {
             require(bytes.size == PvidHeader.SLOT_SIZE)
@@ -40,12 +37,15 @@ internal data class PvidHeader(
     val fileId: ByteArray,
     val passwordSalt: ByteArray,
     val noncePrefix: ByteArray,
-    val slots: List<PvidKeySlot>
+    val slots: List<PvidKeySlot>,
+    val version: Int = VERSION
 ) {
-    fun coreBytes(): ByteArray =
-        ByteBuffer.allocate(CORE_SIZE).order(ByteOrder.BIG_ENDIAN)
-            .put(MAGIC).putInt(VERSION).putInt(CHUNK_SIZE).putLong(plaintextSize)
+    fun coreBytes(): ByteArray {
+        val magic = if (version == LEGACY_VERSION) LEGACY_MAGIC else MAGIC
+        return ByteBuffer.allocate(CORE_SIZE).order(ByteOrder.BIG_ENDIAN)
+            .put(magic).putInt(version).putInt(CHUNK_SIZE).putLong(plaintextSize)
             .put(fileId).put(passwordSalt).put(noncePrefix).array()
+    }
 
     fun serialize(): ByteArray {
         require(slots.size == SLOT_COUNT)
@@ -70,10 +70,8 @@ internal data class PvidHeader(
 
     fun expectedFileLength(): Long {
         val count = chunkCount()
-        return Math.addExact(
-            HEADER_SIZE.toLong(),
-            Math.addExact(plaintextSize, Math.multiplyExact(count, GCM_TAG_BYTES.toLong()))
-        )
+        return Math.addExact(HEADER_SIZE.toLong(),
+            Math.addExact(plaintextSize, Math.multiplyExact(count, GCM_TAG_BYTES.toLong())))
     }
 
     companion object {
@@ -87,24 +85,30 @@ internal data class PvidHeader(
         const val WRAPPED_KEY_SIZE = 48
         const val MODE_MASTER = 0
         const val MODE_INDIVIDUAL = 1
-        const val VERSION = 2
-        val MAGIC = "PVID0002".toByteArray(Charsets.US_ASCII)
+        const val LEGACY_VERSION = 2
+        const val VERSION = 3
+        val LEGACY_MAGIC = "PVID0002".toByteArray(Charsets.US_ASCII)
+        val MAGIC = "PVID0003".toByteArray(Charsets.US_ASCII)
 
         fun fromBytes(bytes: ByteArray): PvidHeader {
-            require(bytes.size == HEADER_SIZE) { "Invalid PVID header length." }
+            require(bytes.size == HEADER_SIZE) { "Invalid encrypted-video header length." }
             val input = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-            val magic = ByteArray(MAGIC.size).also(input::get)
-            require(magic.contentEquals(MAGIC)) { "Not a portable PVID v2 file." }
-            require(input.int == VERSION) { "Unsupported encrypted-video version." }
+            val magic = ByteArray(8).also(input::get)
+            val version = input.int
+            val valid = (version == VERSION && magic.contentEquals(MAGIC)) ||
+                (version == LEGACY_VERSION && magic.contentEquals(LEGACY_MAGIC))
+            require(valid) { "Unsupported encrypted-video format." }
             require(input.int == CHUNK_SIZE) { "Unsupported encrypted-video chunk size." }
             val size = input.long
             require(size >= 0L) { "Invalid media size." }
             val fileId = ByteArray(16).also(input::get)
             val salt = ByteArray(16).also(input::get)
             val noncePrefix = ByteArray(8).also(input::get)
-            val slots = List(SLOT_COUNT) { PvidKeySlot.fromBytes(ByteArray(SLOT_SIZE).also(input::get)) }
+            val slots = List(SLOT_COUNT) {
+                PvidKeySlot.fromBytes(ByteArray(SLOT_SIZE).also(input::get))
+            }
             require(slots.any { it.generation > 0 }) { "No usable password envelope." }
-            return PvidHeader(size, fileId, salt, noncePrefix, slots)
+            return PvidHeader(size, fileId, salt, noncePrefix, slots, version)
         }
     }
 }

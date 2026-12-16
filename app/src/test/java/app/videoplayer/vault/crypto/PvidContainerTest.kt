@@ -4,24 +4,26 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.ByteArrayInputStream
 import java.io.RandomAccessFile
 import java.util.Random
 
 class PvidContainerTest {
     @Test
-    fun fileIsPortableWithOnlyTheMasterPassword() {
-        val directory = createTempDir(prefix = "pvid-portable")
+    fun masterPasswordFileIsPortableAndReadsAcrossChunkBoundaries() {
+        val directory = createTempDir(prefix = "pvid-v3")
         val source = File(directory, "source.mp4")
-        val encrypted = File(directory, "movie.pvid")
+        val encrypted = File(directory, "movie.mp4.pvid")
         val original = ByteArray(PvidHeader.CHUNK_SIZE * 2 + 777).also { Random(42L).nextBytes(it) }
         source.writeBytes(original)
 
-        PvidContainer.encryptFile(source, encrypted, "portable-master-pass".toCharArray())
-        // Opening on a clean installation needs only the encrypted file and the password.
-        PvidContainer.open(encrypted, "portable-master-pass".toCharArray()).use { reader ->
+        PvidContainer.encryptFile(source, encrypted, "master-pass-123".toCharArray(), PvidHeader.MODE_MASTER)
+
+        val copy = File(directory, "copied-to-another-device.pvid")
+        encrypted.copyTo(copy)
+        PvidContainer.open(copy, "master-pass-123".toCharArray()).use { reader ->
             assertEquals(original.size.toLong(), reader.plaintextSize)
             val range = ByteArray(4096)
             val start = PvidHeader.CHUNK_SIZE.toLong() - 1200L
@@ -33,85 +35,78 @@ class PvidContainerTest {
     }
 
     @Test
-    fun separatePasswordIsAnAdditionalFactor() {
-        val directory = createTempDir(prefix = "pvid-portable")
-        val source = File(directory, "source.bin").apply { writeBytes(ByteArray(200_000) { 7 }) }
-        val encrypted = File(directory, "sample.pvid")
-        PvidContainer.encryptFile(
-            source, encrypted, "portable-master-pass".toCharArray(), "video-passphrase".toCharArray()
-        )
-        try {
-            PvidContainer.open(encrypted, "portable-master-pass".toCharArray(), null)
-            fail("Expected separate password requirement.")
-        } catch (_: IndividualPasswordRequiredException) { }
-
-        try {
-            PvidContainer.open(encrypted, "wrong-master-pass".toCharArray(), "video-passphrase".toCharArray())
-            fail("Expected incorrect master password.")
-        } catch (_: SecurityException) { }
-
-        try {
-            PvidContainer.open(encrypted, "portable-master-pass".toCharArray(), "wrong-video-pass".toCharArray())
-            fail("Expected incorrect video password.")
-        } catch (_: SecurityException) { }
-
-        PvidContainer.open(
-            encrypted, "portable-master-pass".toCharArray(), "video-passphrase".toCharArray()
-        ).use { assertEquals(200_000L, it.plaintextSize) }
-        directory.deleteRecursively()
-    }
-
-    @Test
-    fun directOutputStreamCreatesPortableContainer() {
-        val original = ByteArray(250_123) { (it % 251).toByte() }
-        val output = ByteArrayOutputStream()
-        PvidContainer.encryptStream(
-            ByteArrayInputStream(original), original.size.toLong(), output,
-            "portable-master-pass".toCharArray(), null
-        )
-        val directory = createTempDir(prefix = "pvid-stream")
-        val encrypted = File(directory, "stream.pvid").apply { writeBytes(output.toByteArray()) }
-        PvidContainer.open(encrypted, "portable-master-pass".toCharArray()).use { reader ->
-            val result = ByteArray(original.size)
-            assertEquals(original.size, reader.readAt(0, result, 0, result.size))
-            assertArrayEquals(original, result)
+    fun individualPasswordWorksWithoutMasterPassword() {
+        val directory = createTempDir(prefix = "pvid-individual")
+        val source = File(directory, "source.bin").apply {
+            writeBytes(ByteArray(300_000) { (it % 251).toByte() })
         }
+        val encrypted = File(directory, "individual.pvid")
+        PvidContainer.encryptFile(source, encrypted, "individual-only-123".toCharArray(),
+            PvidHeader.MODE_INDIVIDUAL)
+
+        val info = encrypted.inputStream().use { PvidContainer.inspect(it) }
+        assertEquals(PvidHeader.MODE_INDIVIDUAL, info.credentialMode)
+        PvidContainer.open(encrypted, "individual-only-123".toCharArray()).use { reader ->
+            assertEquals(source.length(), reader.plaintextSize)
+        }
+        try {
+            PvidContainer.open(encrypted, "wrong-password-123".toCharArray())
+            fail("A wrong individual password must not open the file.")
+        } catch (_: SecurityException) { }
         directory.deleteRecursively()
     }
 
     @Test
-    fun changingPasswordOnlyRewrapsTheVideoKey() {
-        val directory = createTempDir(prefix = "pvid-rotate")
+    fun directStreamEncryptionCanBeDecryptedToAnOutputStream() {
+        val original = ByteArray(PvidHeader.CHUNK_SIZE + 1234) { (it % 239).toByte() }
+        val encryptedOutput = ByteArrayOutputStream()
+        PvidContainer.encryptStream(ByteArrayInputStream(original), original.size.toLong(),
+            encryptedOutput, "master-pass-456".toCharArray(), PvidHeader.MODE_MASTER)
+
+        val directory = createTempDir(prefix = "pvid-stream")
+        val encrypted = File(directory, "stream.pvid").apply { writeBytes(encryptedOutput.toByteArray()) }
+        val decrypted = ByteArrayOutputStream()
+        PvidContainer.open(encrypted, "master-pass-456".toCharArray()).use { reader ->
+            var position = 0L
+            val buffer = ByteArray(PvidHeader.CHUNK_SIZE)
+            while (position < reader.plaintextSize) {
+                val amount = minOf(buffer.size.toLong(), reader.plaintextSize - position).toInt()
+                assertEquals(amount, reader.readAt(position, buffer, 0, amount))
+                decrypted.write(buffer, 0, amount)
+                position += amount
+            }
+        }
+        assertArrayEquals(original, decrypted.toByteArray())
+        directory.deleteRecursively()
+    }
+
+    @Test
+    fun changingFileCredentialDoesNotRewriteEncryptedMedia() {
+        val directory = createTempDir(prefix = "pvid-password")
         val source = File(directory, "source.bin").apply {
             writeBytes(ByteArray(PvidHeader.CHUNK_SIZE + 333) { (it % 251).toByte() })
         }
         val encrypted = File(directory, "sample.pvid")
-        PvidContainer.encryptFile(
-            source, encrypted, "old-master-pass".toCharArray(), "old-video-pass".toCharArray()
-        )
+        PvidContainer.encryptFile(source, encrypted, "old-individual-123".toCharArray(),
+            PvidHeader.MODE_INDIVIDUAL)
         val before = encrypted.readBytes().copyOfRange(PvidHeader.HEADER_SIZE, encrypted.length().toInt())
 
-        PvidContainer.open(
-            encrypted, "old-master-pass".toCharArray(), "old-video-pass".toCharArray()
-        ).use { reader ->
+        PvidContainer.open(encrypted, "old-individual-123".toCharArray()).use { reader ->
             RandomAccessFile(encrypted, "rw").use { random ->
-                PvidPasswordManager.changePasswords(
-                    reader, random.channel, "new-master-pass".toCharArray(), "new-video-pass".toCharArray()
-                )
+                PvidPasswordManager.changeCredential(reader, random.channel,
+                    "new-master-12345".toCharArray(), PvidHeader.MODE_MASTER)
             }
         }
 
         val after = encrypted.readBytes().copyOfRange(PvidHeader.HEADER_SIZE, encrypted.length().toInt())
         assertArrayEquals(before, after)
         try {
-            PvidContainer.open(encrypted, "old-master-pass".toCharArray(), "old-video-pass".toCharArray())
-            fail("Old credentials should no longer work.")
+            PvidContainer.open(encrypted, "old-individual-123".toCharArray())
+            fail("Old password must no longer work.")
         } catch (_: SecurityException) { }
-        PvidContainer.open(
-            encrypted, "new-master-pass".toCharArray(), "new-video-pass".toCharArray()
-        ).use { reader ->
-            val result = ByteArray(128)
-            assertEquals(128, reader.readAt(100, result, 0, result.size))
+        PvidContainer.open(encrypted, "new-master-12345".toCharArray()).use { reader ->
+            assertEquals(source.length(), reader.plaintextSize)
+            assertEquals(PvidHeader.MODE_MASTER, reader.credentialMode)
         }
         directory.deleteRecursively()
     }
