@@ -21,6 +21,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -28,6 +29,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
+import androidx.core.content.FileProvider
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -41,6 +43,7 @@ import app.videoplayer.vault.crypto.PvidHeader
 import app.videoplayer.vault.crypto.PvidPasswordManager
 import app.videoplayer.vault.crypto.PvidReader
 import java.io.FileOutputStream
+import java.io.File
 import java.util.Arrays
 import java.util.concurrent.Executors
 
@@ -58,11 +61,11 @@ class MainActivity : Activity() {
     private var player: ExoPlayer? = null
     private var playerReader: PvidReader? = null
 
-    private data class SourceVideo(val uri: Uri, val name: String, val size: Long)
+    private data class SourceVideo(val uri: Uri, val name: String, val size: Long, val category: DolphinFileCategory)
     private data class BatchDecryptItem(val uri: Uri, val title: String, val password: CharArray,
         val legacySecond: CharArray?, val deleteEncrypted: Boolean)
     private data class BatchDecryptSource(val uri: Uri, val title: String, val info: PvidFileInfo)
-    private var sourceVideos: List<SourceVideo> = emptyList()
+    private var sourceFiles: List<SourceVideo> = emptyList()
     private var pendingCredential: CharArray? = null
     private var pendingBatchDecrypt: List<BatchDecryptItem> = emptyList()
     private var pendingBatchMasterSources: List<BatchDecryptSource> = emptyList()
@@ -71,6 +74,10 @@ class MainActivity : Activity() {
     private var busyText: TextView? = null
     private var pendingCredentialMode: Int = PvidHeader.MODE_MASTER
     private var pendingDeleteOriginal = false
+    private var pendingSourceCategory: DolphinFileCategory = DolphinFileCategory.VIDEO
+    private var pendingSettingsFolderKey: String? = null
+    private var externalOpenFile: File? = null
+    private var externalViewerLaunched = false
 
     private var pendingEncryptedUri: Uri? = null
     private var pendingDecryptPassword: CharArray? = null
@@ -97,9 +104,21 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
-        window.statusBarColor = Color.rgb(18, 15, 29)
-        window.navigationBarColor = Color.rgb(18, 15, 29)
+        window.statusBarColor = Color.rgb(248, 252, 253)
+        window.navigationBarColor = Color.rgb(248, 252, 253)
+        window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        File(cacheDir, "dolphin-open").listFiles()?.forEach { it.delete() }
         showHome()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (externalViewerLaunched) {
+            externalOpenFile?.delete()
+            externalOpenFile = null
+            externalViewerLaunched = false
+        }
     }
 
     override fun onDestroy() {
@@ -109,6 +128,8 @@ class MainActivity : Activity() {
         pendingBatchDecrypt.forEach { wipe(it.password); wipe(it.legacySecond) }
         pendingBatchDecrypt = emptyList()
         clearPendingBatchMaster()
+        externalOpenFile?.delete()
+        File(cacheDir, "dolphin-open").listFiles()?.forEach { it.delete() }
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -119,18 +140,18 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(26), dp(22), dp(14))
-            setBackgroundColor(Color.rgb(18, 15, 29))
+            setBackgroundColor(Color.rgb(248, 252, 253))
         }
         root.addView(TextView(this).apply {
             text = title
             textSize = 28f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+            setTextColor(Color.rgb(35, 63, 79))
         }, LinearLayout.LayoutParams(-1, -2))
         root.addView(TextView(this).apply {
             text = subtitle
             textSize = 14f
-            setTextColor(Color.rgb(184, 174, 205))
+            setTextColor(Color.rgb(105, 133, 147))
             setPadding(0, dp(8), 0, dp(22))
         }, LinearLayout.LayoutParams(-1, -2))
         val scroll = ScrollView(this).apply { isFillViewport = true }
@@ -152,7 +173,7 @@ class MainActivity : Activity() {
         TextView(this).apply {
             text = value
             textSize = size
-            setTextColor(Color.rgb(236, 232, 245))
+            setTextColor(Color.rgb(35, 63, 79))
             setPadding(dp(2), dp(5), dp(2), dp(5))
         }
 
@@ -161,12 +182,12 @@ class MainActivity : Activity() {
             this.hint = hint
             textSize = 16f
             setSingleLine(true)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.rgb(150, 143, 166))
+            setTextColor(Color.rgb(35, 63, 79))
+            setHintTextColor(Color.rgb(132, 158, 171))
             inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                 else InputType.TYPE_CLASS_TEXT
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = rounded(Color.rgb(39, 34, 55), 14)
+            background = rounded(Color.rgb(239, 247, 249), 18)
         }
 
     private fun button(text: String, primary: Boolean = false): Button =
@@ -174,9 +195,9 @@ class MainActivity : Activity() {
             this.text = text
             isAllCaps = false
             textSize = 15f
-            setTextColor(Color.WHITE)
+            setTextColor(Color.rgb(35, 63, 79))
             background = rounded(
-                if (primary) Color.rgb(125, 91, 194) else Color.rgb(54, 47, 72), 15
+                if (primary) Color.rgb(126, 189, 209) else Color.rgb(225, 240, 244), 22
             )
             minHeight = dp(52)
             setPadding(dp(14), dp(8), dp(14), dp(8))
@@ -190,82 +211,77 @@ class MainActivity : Activity() {
 
     private fun showHome() {
         releasePlayback()
-        val screen = createScreen(
-            "Private Video Player",
-            "Encrypt videos into portable files, play them securely, or decrypt them back to normal video files."
-        )
-        add(screen.body, button("Encrypt videos", true).apply {
-            setOnClickListener { chooseSourceVideo() }
-        })
-        add(screen.body, button("Open encrypted video").apply {
-            setOnClickListener { chooseProtectedFile(REQUEST_OPEN_PVID) }
-        })
-        add(screen.body, button("Decrypt videos").apply {
-            setOnClickListener { chooseProtectedFile(REQUEST_DECRYPT_PVID) }
-        })
-        add(screen.body, button("Change an encrypted file's password").apply {
-            setOnClickListener { chooseProtectedFile(REQUEST_CHANGE_PVID_PASSWORD) }
-        })
-        add(screen.body, button("Settings").apply {
-            setOnClickListener { showSettings() }
-        })
+        val screen = createScreen("Dolphin", "A calm, private place for your videos, photos, music and files.")
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.dolphin_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Dolphin logo"
+        }
+        screen.body.addView(logo, LinearLayout.LayoutParams(-1, dp(156)).apply { bottomMargin = dp(4) })
+        add(screen.body, button("Encrypt files", true).apply { setOnClickListener { chooseSourceVideo() } })
+        add(screen.body, button("Open encrypted file").apply { setOnClickListener { chooseProtectedFile(REQUEST_OPEN_PVID) } })
+        add(screen.body, button("Decrypt files").apply { setOnClickListener { chooseProtectedFile(REQUEST_DECRYPT_PVID) } })
+        add(screen.body, button("Change file password").apply { setOnClickListener { chooseProtectedFile(REQUEST_CHANGE_PVID_PASSWORD) } })
+        add(screen.body, button("Settings").apply { setOnClickListener { showSettings() } })
         val info = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(Color.rgb(35, 30, 49), 18)
+            background = rounded(Color.rgb(231, 244, 247), 24)
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        add(info, label("PORTABLE FILES · TWO SEPARATE LOCATIONS", 13f).apply {
+        add(info, label("ONE APP · FIVE FILE TYPES", 13f).apply {
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(202, 181, 241))
+            setTextColor(Color.rgb(59, 128, 150))
         }, 5)
         add(info, label(
-            "Encrypted files and decrypted videos have separate default folders. Choose each once; change them later in Settings. Each .pvid file carries its own salt and password envelope, so it can be opened on another device using the same password.",
+            "Dolphin protects files with authenticated encryption. Choose separate encrypted and restored folders for videos, images, audio, documents and other files in Settings.",
             14f
-        ).apply { setTextColor(Color.rgb(193, 184, 210)) }, 0)
+        ).apply { setTextColor(Color.rgb(91, 124, 140)) }, 0)
         add(screen.body, info, 10)
         add(screen.body, label(
-            "Master passwords saved in Settings are protected on this phone with Android Keystore. The encrypted files do not rely on that phone-only key.",
+            "Video and audio open in Dolphin. Other file types open with a compatible app after being decrypted to a temporary private cache file.",
             12f
-        ).apply { setTextColor(Color.rgb(155, 147, 174)) }, 0)
+        ).apply { setTextColor(Color.rgb(109, 139, 153)) }, 0)
         setContentView(screen.root)
     }
 
     private fun showSettings() {
-        val screen = createScreen("Settings", "Change default storage folders and the password saved on this device.")
-        add(screen.body, label("ENCRYPTED VIDEO DESTINATION", 12f).apply {
+        val screen = createScreen("Settings", "Choose separate encrypted and restored folders for each file type.")
+        DolphinFileCategory.values().forEach { category ->
+            add(screen.body, label(category.label.uppercase(), 13f).apply {
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(59, 128, 150))
+            }, 2)
+            add(screen.body, label("Encrypted folder · " + folderDisplay(category.encryptedFolderKey), 12f))
+            add(screen.body, button("Choose encrypted " + category.label.lowercase() + " folder").apply {
+                setOnClickListener {
+                    pendingSettingsFolderKey = category.encryptedFolderKey
+                    chooseFolder(REQUEST_SETTINGS_ENCRYPT_FOLDER)
+                }
+            })
+            add(screen.body, label("Decrypted folder · " + folderDisplay(category.decryptedFolderKey), 12f))
+            add(screen.body, button("Choose decrypted " + category.label.lowercase() + " folder").apply {
+                setOnClickListener {
+                    pendingSettingsFolderKey = category.decryptedFolderKey
+                    chooseFolder(REQUEST_SETTINGS_DECRYPT_FOLDER)
+                }
+            }, 14)
+        }
+        add(screen.body, label("MASTER PASSWORD", 13f).apply {
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(202, 181, 241))
-        }, 2)
-        add(screen.body, label(folderDisplay(KEY_ENCRYPT_FOLDER), 13f))
-        add(screen.body, button("Choose / change encrypted folder").apply {
-            setOnClickListener { chooseFolder(REQUEST_SETTINGS_ENCRYPT_FOLDER) }
-        })
-        add(screen.body, label("DECRYPTED VIDEO DESTINATION", 12f).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(202, 181, 241))
-        }, 2)
-        add(screen.body, label(folderDisplay(KEY_DECRYPT_FOLDER), 13f))
-        add(screen.body, button("Choose / change decrypted folder").apply {
-            setOnClickListener { chooseFolder(REQUEST_SETTINGS_DECRYPT_FOLDER) }
-        })
-        add(screen.body, label("MASTER PASSWORD", 12f).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(202, 181, 241))
+            setTextColor(Color.rgb(59, 128, 150))
         }, 8)
         add(screen.body, label(
-            if (MasterPasswordStore.hasPassword(this)) {
-                "A master password is saved securely on this device."
-            } else {
-                "No master password is saved yet. You can enter one here or create it the first time you encrypt using Master password."
-            }, 13f
+            if (MasterPasswordStore.hasPassword(this)) "A master password is saved securely on this device."
+            else "No master password is saved yet. You can enter one here or create it during encryption.",
+            13f
         ))
         add(screen.body, button("Enter / change master password", true).apply {
             setOnClickListener { showMasterPasswordSettings() }
         })
         add(screen.body, label(
-            "Changing the saved master password affects future encryptions and the password available on this phone. Existing .pvid files keep the password they were originally encrypted with. Use the file-password option to update an individual file.",
+            "The encrypted file itself remains portable and does not depend on this phone's saved master-password copy.",
             12f
-        ).apply { setTextColor(Color.rgb(155, 147, 174)) }, 14)
+        ).apply { setTextColor(Color.rgb(109, 139, 153)) }, 14)
         add(screen.body, button("Back").apply { setOnClickListener { showHome() } })
         setContentView(screen.root)
     }
@@ -332,14 +348,24 @@ class MainActivity : Activity() {
     }
 
     private fun chooseSourceVideo() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "video/*"
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-        }
-        startActivityForResult(intent, REQUEST_SOURCE)
+        val items = DolphinFileCategory.values()
+        AlertDialog.Builder(this)
+            .setTitle("Choose the file type")
+            .setItems(items.map { it.label + "  ·  ." + it.encryptedExtension }.toTypedArray()) { _, which ->
+                pendingSourceCategory = items[which]
+                val category = pendingSourceCategory
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = category.pickerMimeType
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                }
+                try { startActivityForResult(intent, REQUEST_SOURCE) }
+                catch (_: Exception) { toast("Android could not open the file picker.") }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun chooseProtectedFile(requestCode: Int) {
@@ -370,10 +396,10 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != Activity.RESULT_OK) {
             when (requestCode) {
-                REQUEST_SOURCE -> sourceVideos = emptyList()
+                REQUEST_SOURCE -> sourceFiles = emptyList()
                 REQUEST_ENCRYPT_FOLDER -> {
                     clearPendingEncryption()
-                    sourceVideos = emptyList()
+                    sourceFiles = emptyList()
                 }
                 REQUEST_DECRYPT_FOLDER -> {
                     clearPendingDecryption()
@@ -398,39 +424,47 @@ class MainActivity : Activity() {
                     keepPermission(resultIntent, source)
                     val size = querySize(source)
                     if (size == null || size <= 0L) {
-                        toast("One selected video has an unknown size or cannot be read. Select local downloaded videos.")
+                        toast("One selected file has an unknown size or cannot be read.")
                         return
                     }
-                    items += SourceVideo(source, queryDisplayName(source) ?: "video.mp4", size)
+                    items += SourceVideo(source, queryDisplayName(source) ?: "file.bin", size, pendingSourceCategory)
                 }
-                if (items.isEmpty()) { toast("No videos selected."); return }
-                sourceVideos = items
+                if (items.isEmpty()) { toast("No files selected."); return }
+                sourceFiles = items
                 showEncryptDialog()
             }
             REQUEST_ENCRYPT_FOLDER -> {
                 keepPermission(resultIntent)
-                saveFolder(KEY_ENCRYPT_FOLDER, uri)
+                val category = sourceFiles.firstOrNull()?.category ?: DolphinFileCategory.VIDEO
+                saveFolder(category.encryptedFolderKey, uri)
                 encryptIntoSavedFolder()
             }
             REQUEST_DECRYPT_FOLDER -> {
                 keepPermission(resultIntent)
-                saveFolder(KEY_DECRYPT_FOLDER, uri)
-                val folder = getSavedFolder(KEY_DECRYPT_FOLDER)
+                val category = pendingBatchDecrypt.firstOrNull()?.title?.let {
+                    DolphinFileCategory.fromEncryptedName(it)
+                } ?: pendingBatchMasterSources.firstOrNull()?.title?.let {
+                    DolphinFileCategory.fromEncryptedName(it)
+                } ?: DolphinFileCategory.fromEncryptedName(pendingDecryptTitle)
+                saveFolder(category.decryptedFolderKey, uri)
+                val folder = getSavedFolder(category.decryptedFolderKey)
                 if (folder != null && pendingBatchDecrypt.isNotEmpty()) decryptBatchIntoFolder(folder)
                 else if (folder != null && pendingBatchMasterSources.isNotEmpty()) decryptBatchWithMaster(folder)
                 else decryptIntoSavedFolder()
             }
             REQUEST_SETTINGS_ENCRYPT_FOLDER -> {
                 keepPermission(resultIntent)
-                saveFolder(KEY_ENCRYPT_FOLDER, uri)
+                saveFolder(pendingSettingsFolderKey ?: DolphinFileCategory.VIDEO.encryptedFolderKey, uri)
+                pendingSettingsFolderKey = null
                 showSettings()
-                toast("Encrypted-video folder updated.")
+                toast("Encrypted folder updated.")
             }
             REQUEST_SETTINGS_DECRYPT_FOLDER -> {
                 keepPermission(resultIntent)
-                saveFolder(KEY_DECRYPT_FOLDER, uri)
+                saveFolder(pendingSettingsFolderKey ?: DolphinFileCategory.VIDEO.decryptedFolderKey, uri)
+                pendingSettingsFolderKey = null
                 showSettings()
-                toast("Decrypted-video folder updated.")
+                toast("Decrypted folder updated.")
             }
             REQUEST_OPEN_PVID, REQUEST_CHANGE_PVID_PASSWORD -> {
                 keepPermission(resultIntent)
@@ -444,6 +478,13 @@ class MainActivity : Activity() {
                 } else selected += uri
                 val unique = selected.distinct()
                 unique.forEach { keepPermission(resultIntent, it) }
+                val categories = unique.map {
+                    DolphinFileCategory.fromEncryptedName(queryDisplayName(it) ?: "file.pvid")
+                }.distinct()
+                if (categories.size > 1) {
+                    toast("For batch decryption, select files from one type at a time. Their folders are kept separate.")
+                    return
+                }
                 if (unique.size > 1) startBatchDecryptCollection(unique)
                 else inspectProtectedFile(uri, requestCode)
             }
@@ -500,46 +541,42 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
         }
-        val totalBytes = sourceVideos.sumOf { it.size }
-        add(panel, label("Selected: " + sourceVideos.size + " video(s)", 14f), 2)
-        add(panel, label(sourceVideos.take(6).joinToString("\n") { "• " + it.name } +
-            if (sourceVideos.size > 6) "\n…and " + (sourceVideos.size - 6) + " more" else "", 12f)
-            .apply { setTextColor(Color.rgb(170, 162, 190)) }, 4)
-        add(panel, label(formatBytes(totalBytes) + " total · Originals are kept unless you request deletion.", 12f)
-            .apply { setTextColor(Color.rgb(170, 162, 190)) }, 8)
+        val category = sourceFiles.firstOrNull()?.category ?: pendingSourceCategory
+        val totalBytes = sourceFiles.sumOf { it.size }
+        add(panel, label("Selected: " + sourceFiles.size + " " + category.label.lowercase() + " file(s)", 14f), 2)
+        add(panel, label(sourceFiles.take(6).joinToString("\n") { "• " + it.name } +
+            if (sourceFiles.size > 6) "\n…and " + (sourceFiles.size - 6) + " more" else "", 12f)
+            .apply { setTextColor(Color.rgb(108, 138, 152)) }, 4)
+        add(panel, label(formatBytes(totalBytes) + " total · Original files are kept unless you request deletion.", 12f)
+            .apply { setTextColor(Color.rgb(108, 138, 152)) }, 8)
         add(panel, label("ENCRYPT WITH", 12f).apply {
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(202, 181, 241))
+            setTextColor(Color.rgb(59, 128, 150))
         }, 2)
         val modes = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
-        val masterChoice = RadioButton(this).apply { text = "Master password"; setTextColor(Color.WHITE); id = View.generateViewId() }
-        val individualChoice = RadioButton(this).apply { text = "Individual password for this video"; setTextColor(Color.WHITE); id = View.generateViewId() }
+        val masterChoice = RadioButton(this).apply { text = "Master password"; setTextColor(Color.rgb(35, 63, 79)); id = View.generateViewId() }
+        val individualChoice = RadioButton(this).apply { text = "One individual password for this batch"; setTextColor(Color.rgb(35, 63, 79)); id = View.generateViewId() }
         modes.addView(masterChoice); modes.addView(individualChoice); modes.check(masterChoice.id)
         add(panel, modes, 6)
-
         val savedMaster = try { MasterPasswordStore.load(this) } catch (_: Exception) { null }
         val masterInfo = label(
             if (savedMaster != null) "The saved master password will be used. Manage it in Settings."
             else "No master password is saved. Enter one here; it will be stored securely on this phone.",
             12f
-        ).apply { setTextColor(Color.rgb(176, 166, 198)) }
+        ).apply { setTextColor(Color.rgb(106, 138, 153)) }
         val master = field("Master password (8+ characters)", true)
         val masterConfirm = field("Confirm master password", true)
-                val individual = field("Individual password (8+ characters)", true)
+        val individual = field("Individual password (8+ characters)", true)
         val individualConfirm = field("Confirm individual password", true)
-        add(panel, masterInfo, 2)
-        add(panel, master, 3)
-        add(panel, masterConfirm, 8)
-        add(panel, individual, 3)
-        add(panel, individualConfirm, 8)
+        add(panel, masterInfo, 2); add(panel, master, 3); add(panel, masterConfirm, 8)
+        add(panel, individual, 3); add(panel, individualConfirm, 8)
         individual.visibility = View.GONE
         individualConfirm.visibility = View.GONE
         val deleteOriginal = CheckBox(this).apply {
-            text = "Delete original unencrypted videos after successful encryption"
-            setTextColor(Color.WHITE)
+            text = "Delete original files only after successful encryption"
+            setTextColor(Color.rgb(35, 63, 79))
         }
         add(panel, deleteOriginal, 0)
-
         fun refresh() {
             val useMaster = modes.checkedRadioButtonId == masterChoice.id
             masterInfo.visibility = if (useMaster) View.VISIBLE else View.GONE
@@ -550,11 +587,10 @@ class MainActivity : Activity() {
         }
         modes.setOnCheckedChangeListener { _, _ -> refresh() }
         refresh()
-
         val dialog = AlertDialog.Builder(this)
-            .setTitle(if (sourceVideos.size == 1) "Encrypt video" else "Encrypt " + sourceVideos.size + " videos")
+            .setTitle(if (sourceFiles.size == 1) "Encrypt file" else "Encrypt " + sourceFiles.size + " files")
             .setView(panel)
-            .setNegativeButton("Cancel") { _, _ -> wipe(savedMaster); sourceVideos = emptyList() }
+            .setNegativeButton("Cancel") { _, _ -> wipe(savedMaster); sourceFiles = emptyList() }
             .setPositiveButton("Continue", null)
             .create()
         dialog.setOnShowListener {
@@ -597,10 +633,10 @@ class MainActivity : Activity() {
         pendingDeleteOriginal = false
     }
 
-    private fun nextEncryptedNumber(directory: DocumentFile): Int {
+    private fun nextEncryptedNumber(directory: DocumentFile, extension: String): Int {
+        val pattern = Regex("^(\\d+)\\." + Regex.escape(extension) + "$", RegexOption.IGNORE_CASE)
         val highest = directory.listFiles().mapNotNull { file ->
-            Regex("^(\\d+)\\.pvid$", RegexOption.IGNORE_CASE)
-                .matchEntire(file.name ?: "")?.groupValues?.get(1)?.toIntOrNull()
+            pattern.matchEntire(file.name ?: "")?.groupValues?.get(1)?.toIntOrNull()
         }.maxOrNull() ?: 0
         return highest + 1
     }
@@ -610,7 +646,8 @@ class MainActivity : Activity() {
     }
 
     private fun encryptIntoSavedFolder() {
-        val folder = getSavedFolder(KEY_ENCRYPT_FOLDER)
+        val category = sourceFiles.firstOrNull()?.category ?: pendingSourceCategory
+        val folder = getSavedFolder(category.encryptedFolderKey)
         if (folder == null) {
             chooseFolder(REQUEST_ENCRYPT_FOLDER)
             return
@@ -619,15 +656,23 @@ class MainActivity : Activity() {
     }
 
     private fun encryptIntoFolder(directory: DocumentFile) {
-        val sources = sourceVideos.toList()
-        if (sources.isEmpty()) { clearPendingEncryption(); toast("Select at least one video."); return }
+        val sources = sourceFiles.toList()
+        if (sources.isEmpty()) { clearPendingEncryption(); toast("Select at least one file."); return }
+        val category = sources.first().category
+        if (sources.any { it.category != category }) {
+            clearPendingEncryption()
+            sourceFiles = emptyList()
+            showError("Mixed file types", "Encrypt one file type per batch so each type can be stored in its own folder.")
+            return
+        }
         val password = pendingCredential?.copyOf() ?: run {
             toast("Choose a password before encrypting.")
             return
         }
         val mode = pendingCredentialMode
         val deleteSource = pendingDeleteOriginal
-        val firstNumber = nextEncryptedNumber(directory)
+        val extension = category.encryptedExtension
+        val firstNumber = nextEncryptedNumber(directory, extension)
         showBusy("Preparing batch encryption…")
         worker.execute {
             val completed = mutableListOf<String>()
@@ -636,7 +681,7 @@ class MainActivity : Activity() {
             try {
                 sources.forEachIndexed { index, source ->
                     mainHandler.post { updateBusyText("Encrypting " + (index + 1) + " of " + sources.size + "…") }
-                    val outputName = (firstNumber + index).toString() + ".pvid"
+                    val outputName = (firstNumber + index).toString() + "." + extension
                     val destination = createUniqueFile(directory, outputName, "application/octet-stream")
                         ?: throw IllegalStateException("Could not create " + outputName + ".")
                     try {
@@ -668,22 +713,23 @@ class MainActivity : Activity() {
                 mainHandler.post {
                     dismissBusy()
                     clearPendingEncryption()
-                    sourceVideos = emptyList()
-                    val message = "Encrypted " + completed.size + " video(s): " + completed.joinToString(", ") +
+                    sourceFiles = emptyList()
+                    val message = "Encrypted " + completed.size + " " + category.label.lowercase() + " file(s): " +
+                        completed.joinToString(", ") +
                         (if (deleteSource && keptOriginals.isNotEmpty())
                             "\nOriginals Android kept: " + keptOriginals.joinToString(", ")
-                         else if (deleteSource) "\nOriginal videos were deleted after successful encryption."
-                         else "\nOriginal videos were kept.") +
-                        "\nOriginal filenames are encrypted inside each .pvid file."
-                    AlertDialog.Builder(this).setTitle("Batch encryption complete")
+                         else if (deleteSource) "\nOriginal files were deleted after successful encryption."
+                         else "\nOriginal files were kept.") +
+                        "\nOriginal filenames are encrypted inside each ." + extension + " file."
+                    AlertDialog.Builder(this).setTitle("Encryption complete")
                         .setMessage(message).setPositiveButton("Done") { _, _ -> showHome() }.show()
                 }
             } catch (error: Exception) {
                 mainHandler.post {
                     dismissBusy()
                     clearPendingEncryption()
-                    sourceVideos = emptyList()
-                    val message = "Encrypted " + completed.size + " of " + sources.size + " video(s)." +
+                    sourceFiles = emptyList()
+                    val message = "Encrypted " + completed.size + " of " + sources.size + " file(s)." +
                         (if (completed.isNotEmpty()) "\nCompleted: " + completed.joinToString(", ") else "") +
                         "\nFailed: " + (failedName ?: "unknown") +
                         "\n" + (error.message ?: "Encryption failed.") +
@@ -702,7 +748,7 @@ class MainActivity : Activity() {
                 val input = contentResolver.openInputStream(uri)
                     ?: throw IllegalStateException("Could not open the selected file.")
                 val info = input.use { PvidContainer.inspect(it) }
-                val title = queryDisplayName(uri) ?: "Protected video.pvid"
+                val title = queryDisplayName(uri) ?: "Protected file.div"
                 mainHandler.post {
                     dismissBusy()
                     when (requestCode) {
@@ -714,7 +760,7 @@ class MainActivity : Activity() {
             } catch (error: Exception) {
                 mainHandler.post {
                     dismissBusy()
-                    showError("Not a supported encrypted video", error.message ?: "Choose a PVID file.")
+                    showError("Not a supported encrypted file", error.message ?: "Choose a Dolphin file (.div, .gmi, .dua, .cod, .hto) or a legacy .pvid file.")
                 }
             }
         }
@@ -736,7 +782,7 @@ class MainActivity : Activity() {
         } else null
         val first = field(
             if (info.requiresLegacySecondPassword || info.credentialMode == PvidHeader.MODE_MASTER)
-                "Master password" else "Individual video password",
+                "Master password" else "Individual file password",
             true
         )
         if (saved != null) first.setText(String(saved))
@@ -753,8 +799,8 @@ class MainActivity : Activity() {
         val legacySecond = if (info.requiresLegacySecondPassword) field("Legacy separate video password", true) else null
         legacySecond?.let { add(panel, it, 5) }
         val deleteEncrypted = if (decrypt) CheckBox(this).apply {
-            text = "Delete this encrypted .pvid file after successful decryption"
-            setTextColor(Color.WHITE)
+            text = "Delete this encrypted file after successful decryption"
+            setTextColor(Color.rgb(35, 63, 79))
         } else null
         deleteEncrypted?.let {
             it.isChecked = defaultDeleteEncrypted
@@ -765,7 +811,7 @@ class MainActivity : Activity() {
             .setTitle(if (decrypt) "Decrypt " + title else "Unlock " + title)
             .setView(panel)
             .setNegativeButton("Cancel") { _, _ -> wipe(saved); onBatchCancel?.invoke() }
-            .setPositiveButton(if (onBatchCredential != null) "Add password" else if (decrypt) "Decrypt and save" else "Play video", null)
+            .setPositiveButton(if (onBatchCredential != null) "Add password" else if (decrypt) "Decrypt and save" else "Open file", null)
             .create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -832,23 +878,23 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
         }
-        add(panel, label("Selected: " + sources.size + " encrypted video(s)", 14f), 4)
+        add(panel, label("Selected: " + sources.size + " encrypted file(s)", 14f), 4)
         add(panel, label(
             sources.take(6).joinToString("\n") { "• " + it.title } +
                 if (sources.size > 6) "\n…and " + (sources.size - 6) + " more" else "",
             12f
-        ).apply { setTextColor(Color.rgb(170, 162, 190)) }, 8)
+        ).apply { setTextColor(Color.rgb(108, 138, 152)) }, 8)
 
         val savedMaster = try { MasterPasswordStore.load(this) } catch (_: Exception) { null }
         val modes = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         val masterChoice = RadioButton(this).apply {
             text = "Try one master password across the whole batch"
-            setTextColor(Color.WHITE)
+            setTextColor(Color.rgb(35, 63, 79))
             id = View.generateViewId()
         }
         val individualChoice = RadioButton(this).apply {
             text = "Enter a separate password for each file"
-            setTextColor(Color.WHITE)
+            setTextColor(Color.rgb(35, 63, 79))
             id = View.generateViewId()
         }
         modes.addView(masterChoice)
@@ -859,12 +905,12 @@ class MainActivity : Activity() {
         val note = label(
             "The master password is tried first on every selected file. Any file it cannot unlock will be shown afterward for its own password.",
             12f
-        ).apply { setTextColor(Color.rgb(176, 166, 198)) }
+        ).apply { setTextColor(Color.rgb(106, 138, 153)) }
         val masterPassword = field("Master password (8+ characters)", true)
         if (savedMaster != null) masterPassword.setText(String(savedMaster))
         val deleteEncrypted = CheckBox(this).apply {
             text = "Delete encrypted originals after successful decryption"
-            setTextColor(Color.WHITE)
+            setTextColor(Color.rgb(35, 63, 79))
         }
         add(panel, note, 5)
         add(panel, masterPassword, 6)
@@ -916,7 +962,8 @@ class MainActivity : Activity() {
     ) {
         if (index >= sources.size) {
             pendingBatchDecrypt = collected.toList()
-            val folder = getSavedFolder(KEY_DECRYPT_FOLDER)
+            val category = DolphinFileCategory.fromEncryptedName(sources.first().title)
+            val folder = getSavedFolder(category.decryptedFolderKey)
             if (folder == null) chooseFolder(REQUEST_DECRYPT_FOLDER) else decryptBatchIntoFolder(folder)
             return
         }
@@ -943,7 +990,8 @@ class MainActivity : Activity() {
         pendingBatchMasterSources = sources
         pendingBatchMasterPassword = password
         pendingBatchMasterDeleteEncrypted = deleteEncrypted
-        val folder = getSavedFolder(KEY_DECRYPT_FOLDER)
+        val category = DolphinFileCategory.fromEncryptedName(sources.first().title)
+        val folder = getSavedFolder(category.decryptedFolderKey)
         if (folder == null) chooseFolder(REQUEST_DECRYPT_FOLDER) else decryptBatchWithMaster(folder)
     }
 
@@ -1002,10 +1050,10 @@ class MainActivity : Activity() {
                             openedReader.originalFileName ?: decryptOutputName(source.title)
                         )
                         val createdDestination = createUniqueFile(directory, outputName, mimeForName(outputName))
-                            ?: throw IllegalStateException("Could not create restored video " + outputName + ".")
+                            ?: throw IllegalStateException("Could not create restored file " + outputName + ".")
                         destination = createdDestination
                         val output = contentResolver.openOutputStream(createdDestination.uri, "w")
-                            ?: throw IllegalStateException("Could not write to the decrypted-video folder.")
+                            ?: throw IllegalStateException("Could not write to the decrypted folder.")
                         var position = 0L
                         val buffer = ByteArray(PvidHeader.CHUNK_SIZE)
                         try {
@@ -1023,7 +1071,7 @@ class MainActivity : Activity() {
                         } finally {
                             Arrays.fill(buffer, 0)
                         }
-                        check(position == plainSize) { "Decrypted video size validation failed." }
+                        check(position == plainSize) { "Decrypted file size validation failed." }
                         val restoredSize = createdDestination.length()
                         check(restoredSize <= 0L || restoredSize == plainSize) {
                             "The restored video file did not finish writing correctly."
@@ -1219,29 +1267,86 @@ class MainActivity : Activity() {
 
     private fun openForPlayback(uri: Uri, title: String, password: CharArray,
                                 legacySecond: CharArray?, mode: Int) {
-        showBusy("Unlocking encrypted video…")
+        showBusy("Unlocking encrypted file…")
         worker.execute {
             var reader: PvidReader? = null
             try {
                 val descriptor = contentResolver.openFileDescriptor(uri, "r")
                     ?: throw IllegalStateException("Could not open encrypted file for random access.")
-                reader = PvidContainer.open(descriptor, password, legacySecond)
-                val opened = reader ?: throw IllegalStateException("Could not open encrypted video.")
-                reader = null
+                val openedReader = PvidContainer.open(descriptor, password, legacySecond)
+                reader = openedReader
+                val originalName = safeFileName(openedReader.originalFileName ?: decryptOutputName(title))
                 if (mode == PvidHeader.MODE_MASTER && !MasterPasswordStore.hasPassword(this)) {
-                    MasterPasswordStore.save(this, password)
+                    try { MasterPasswordStore.save(this, password) } catch (_: Exception) { }
                 }
-                mainHandler.post {
-                    dismissBusy()
-                    startPlayback(opened.originalFileName ?: title.removeSuffix(".pvid"), opened)
+                val category = DolphinFileCategory.fromEncryptedName(title)
+                if (category == DolphinFileCategory.VIDEO || category == DolphinFileCategory.AUDIO) {
+                    reader = null
+                    mainHandler.post {
+                        dismissBusy()
+                        startPlayback(originalName, openedReader)
+                    }
+                } else {
+                    val temporary = decryptReaderToCache(openedReader, originalName)
+                    openedReader.close()
+                    reader = null
+                    mainHandler.post {
+                        dismissBusy()
+                        openTemporaryWithCompatibleApp(temporary, originalName)
+                    }
                 }
             } catch (error: Exception) {
                 reader?.close()
                 mainHandler.post {
                     dismissBusy()
-                    showError("Unable to unlock video", error.message ?: "Wrong password or damaged file.")
+                    showError("Unable to open file", error.message ?: "Wrong password, damaged file, or no compatible viewer.")
                 }
             } finally { wipe(password); wipe(legacySecond) }
+        }
+    }
+
+    private fun decryptReaderToCache(reader: PvidReader, originalName: String): File {
+        val directory = File(cacheDir, "dolphin-open")
+        if (!directory.exists() && !directory.mkdirs()) throw IllegalStateException("Could not prepare private viewing storage.")
+        directory.listFiles()?.forEach { it.delete() }
+        val destination = File(directory, safeFileName(originalName))
+        val buffer = ByteArray(PvidHeader.CHUNK_SIZE)
+        var position = 0L
+        try {
+            FileOutputStream(destination).use { output ->
+                while (position < reader.plaintextSize) {
+                    val amount = minOf(buffer.size.toLong(), reader.plaintextSize - position).toInt()
+                    val count = reader.readAt(position, buffer, 0, amount)
+                    check(count == amount) { "Decrypted file ended unexpectedly." }
+                    output.write(buffer, 0, count)
+                    Arrays.fill(buffer, 0, count, 0.toByte())
+                    position += count.toLong()
+                }
+                output.fd.sync()
+            }
+        } catch (error: Exception) {
+            destination.delete()
+            throw error
+        } finally { Arrays.fill(buffer, 0) }
+        check(destination.length() == reader.plaintextSize) { "Temporary file verification failed." }
+        return destination
+    }
+
+    private fun openTemporaryWithCompatibleApp(file: File, displayName: String) {
+        try {
+            val contentUri = FileProvider.getUriForFile(this, packageName + ".fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, mimeForName(displayName))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            externalOpenFile = file
+            externalViewerLaunched = true
+            startActivity(Intent.createChooser(intent, "Open with"))
+        } catch (_: Exception) {
+            externalOpenFile = null
+            externalViewerLaunched = false
+            file.delete()
+            showError("No compatible app found", "Install an app that can open this file type, or use Decrypt to save a normal copy.")
         }
     }
 
@@ -1253,19 +1358,17 @@ class MainActivity : Activity() {
         pendingDecryptPassword = password
         pendingLegacySecondPassword = legacySecond
         pendingDeleteEncrypted = deleteEncrypted
-        val directory = getSavedFolder(KEY_DECRYPT_FOLDER)
-        if (directory == null) {
-            chooseFolder(REQUEST_DECRYPT_FOLDER)
-        } else {
-            decryptIntoFolder(directory)
-        }
+        val category = DolphinFileCategory.fromEncryptedName(title)
+        val directory = getSavedFolder(category.decryptedFolderKey)
+        if (directory == null) chooseFolder(REQUEST_DECRYPT_FOLDER) else decryptIntoFolder(directory)
     }
 
     private fun decryptIntoSavedFolder() {
-        val directory = getSavedFolder(KEY_DECRYPT_FOLDER)
+        val category = DolphinFileCategory.fromEncryptedName(pendingDecryptTitle)
+        val directory = getSavedFolder(category.decryptedFolderKey)
         if (directory == null) {
             clearPendingDecryption()
-            showError("Decrypted folder unavailable", "Choose a decrypted-video folder in Settings and try again.")
+            showError("Decrypted folder unavailable", "Choose a decrypted folder for this file type in Settings and try again.")
             return
         }
         decryptIntoFolder(directory)
@@ -1281,7 +1384,7 @@ class MainActivity : Activity() {
         val legacySecond = pendingLegacySecondPassword?.copyOf()
         val title = pendingDecryptTitle
         val deleteEncrypted = pendingDeleteEncrypted
-        showBusy("Decrypting video to the selected folder…")
+        showBusy("Decrypting file to the selected folder…")
         worker.execute {
             var reader: PvidReader? = null
             var destination: DocumentFile? = null
@@ -1331,7 +1434,7 @@ class MainActivity : Activity() {
                 mainHandler.post {
                     dismissBusy()
                     clearPendingDecryption()
-                    val message = "Decrypted video saved as " + (createdDestination.name ?: outputName) +
+                    val message = "Decrypted file saved as " + (createdDestination.name ?: outputName) +
                         if (deleteEncrypted) {
                             if (encryptedDeleted) ". The original encrypted file was deleted."
                             else ". Android did not allow deleting the encrypted source; it has been kept."
@@ -1385,11 +1488,11 @@ class MainActivity : Activity() {
         add(panel, old, 8)
         add(panel, label("CHANGE FILE PASSWORD TO", 12f).apply {
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(202, 181, 241))
+            setTextColor(Color.rgb(59, 128, 150))
         }, 2)
         val modes = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
-        val masterChoice = RadioButton(this).apply { text = "Saved master password"; setTextColor(Color.WHITE); id = View.generateViewId() }
-        val individualChoice = RadioButton(this).apply { text = "New individual password"; setTextColor(Color.WHITE); id = View.generateViewId() }
+        val masterChoice = RadioButton(this).apply { text = "Saved master password"; setTextColor(Color.rgb(35, 63, 79)); id = View.generateViewId() }
+        val individualChoice = RadioButton(this).apply { text = "New individual password"; setTextColor(Color.rgb(35, 63, 79)); id = View.generateViewId() }
         modes.addView(masterChoice); modes.addView(individualChoice); modes.check(masterChoice.id)
         add(panel, modes, 4)
         val newIndividual = field("New individual password (8+ characters)", true)
@@ -1486,14 +1589,14 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(8), dp(12), dp(8))
-            setBackgroundColor(Color.rgb(18, 15, 29))
+            setBackgroundColor(Color.rgb(248, 252, 253))
         }
         top.addView(button("‹  Home").apply { setOnClickListener { closePlayer() } },
             LinearLayout.LayoutParams(-2, dp(46)))
         top.addView(TextView(this).apply {
             text = title
             textSize = 15f
-            setTextColor(Color.WHITE)
+            setTextColor(Color.rgb(35, 63, 79))
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(dp(12), 0, 0, 0)
@@ -1511,7 +1614,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(7), dp(8), dp(8))
-            setBackgroundColor(Color.rgb(18, 15, 29))
+            setBackgroundColor(Color.rgb(248, 252, 253))
         }
         val speedButton = button("1.0×")
         val aspectButton = button("Fit")
@@ -1560,6 +1663,8 @@ class MainActivity : Activity() {
                         View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                 } else 0
                 fullButton.text = if (immersive) "Exit full" else "Full screen"
+                if (!immersive) window.decorView.systemUiVisibility =
+                    View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
             }
             exo.addListener(object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
@@ -1614,13 +1719,15 @@ class MainActivity : Activity() {
     }
 
     private fun decryptOutputName(encryptedName: String): String {
-        val trimmed = encryptedName.removeSuffix(".pvid").removeSuffix(".PVID")
-        return safeFileName(trimmed).ifBlank { "decrypted-video.mp4" }
+        val extensions = listOf(".pvid", ".div", ".gmi", ".dua", ".cod", ".hto")
+        val trimmed = extensions.firstOrNull { encryptedName.endsWith(it, ignoreCase = true) }
+            ?.let { encryptedName.dropLast(it.length) } ?: encryptedName
+        return safeFileName(trimmed).ifBlank { "decrypted-file.bin" }
     }
 
     private fun mimeForName(name: String): String {
         val extension = name.substringAfterLast('.', "").lowercase()
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "video/mp4"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
     }
 
     private fun expectedEncryptedLength(plainSize: Long): Long {
@@ -1639,7 +1746,7 @@ class MainActivity : Activity() {
             busyText = TextView(this@MainActivity).apply {
                 text = message
                 textSize = 15f
-                setTextColor(Color.WHITE)
+                setTextColor(Color.rgb(35, 63, 79))
                 setPadding(dp(16), 0, 0, 0)
             }
             addView(busyText, LinearLayout.LayoutParams(0, -2, 1f))
