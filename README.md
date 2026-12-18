@@ -1,6 +1,6 @@
-# Private Video Player
+# Dolphin — Private File Vault
 
-Private Video Player is an offline-first Android app that encrypts downloaded videos into portable .pvid files, plays them inside its own player, and decrypts them back to ordinary videos.
+Dolphin is an offline-first Android app that encrypts downloaded videos into portable .pvid files, plays them inside its own player, and decrypts them back to ordinary videos.
 
 ## Batch encryption
 
@@ -66,3 +66,22 @@ GitHub Actions runs unit tests and assembles a debug APK:
 - Older app-private PVID v1 prototype files are not imported by this portable-file workflow.
 - Forgotten file passwords cannot be recovered.
 - Physical-device checks are still required for SD-card deletion permissions, storage-provider behavior, codecs, seeking, large files, and battery usage.
+
+
+## File categories and encrypted extensions
+
+Dolphin uses the same authenticated PVID container for every category. New encrypted files use these visible extensions:
+
+- Videos: `.div`
+- Images: `.gmi`
+- Audio: `.dua`
+- Documents: `.cod`
+- Other files: `.hto`
+
+The original filename and extension remain encrypted inside the container. Existing `.pvid` files remain supported for opening, video playback, decryption and password changes.
+
+Choose a category before selecting source files. Each category has its own encrypted destination and restored destination in Settings. To keep each category in its corresponding folder, each encryption or decryption batch contains only one file category.
+
+Video and audio use Dolphin's built-in Media3 player. Images, documents and other file types are decrypted to a temporary file in Dolphin's private cache and shared with a compatible viewer through a private content URI. Dolphin removes that cache copy when it resumes or closes. This viewer handoff does create a temporary plaintext file; use the Decrypt option when you want a normal restored file saved to your selected folder.
+
+The app is named Dolphin and uses the supplied dolphin logo with a pale white and soft ocean-blue theme.

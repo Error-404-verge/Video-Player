@@ -42,3 +42,18 @@
 
 - No persistent service, WorkManager task, polling, wake lock, background media scan, or network activity.
 - Argon2id runs only when encrypting, unlocking, or changing a password; never on every playback chunk.
+
+
+## Dolphin multi-format file support
+
+Dolphin writes category-specific visible extensions while keeping the same authenticated PVID v4 container format and encrypted original-filename metadata:
+
+- Video: `.div`
+- Image: `.gmi`
+- Audio: `.dua`
+- Document: `.cod`
+- Other: `.hto`
+
+The suffix is a category marker only; it does not select a different cipher or weaken the authenticated file structure. Legacy `.pvid` input remains mapped to the video category and continues to use the existing v2/v3/v4 compatibility reader. Password changes are extension-independent and continue to work on supported PVID v3/v4 files.
+
+There are five independent encrypted destinations and five independent decrypted destinations. A batch uses one category at a time so outputs go to the correct destination. Video and audio are streamed into the in-app Media3 player. Other file categories are decrypted into a temporary private cache file solely for passing a read-only content URI to a compatible external viewer. Dolphin deletes that temporary copy on resume or close; this viewer handoff is not zero-plaintext-at-rest.

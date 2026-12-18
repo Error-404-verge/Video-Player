@@ -87,6 +87,27 @@ class PvidContainerTest {
     }
 
     @Test
+    fun arbitraryDocumentBytesAndFilenameAreProtectedByTheSameContainer() {
+        val directory = createTempDir(prefix = "pvid-document")
+        val source = File(directory, "private-contract.pdf")
+        val encrypted = File(directory, "2.cod")
+        val original = ByteArray(140_000) { ((it * 17) % 253).toByte() }
+        source.writeBytes(original)
+
+        PvidContainer.encryptFile(source, encrypted, "document-pass-456".toCharArray(),
+            PvidHeader.MODE_INDIVIDUAL, source.name)
+
+        PvidContainer.open(encrypted, "document-pass-456".toCharArray()).use { reader ->
+            assertEquals(source.name, reader.originalFileName)
+            assertEquals(original.size.toLong(), reader.plaintextSize)
+            val restored = ByteArray(original.size)
+            assertEquals(original.size, reader.readAt(0L, restored, 0, restored.size))
+            assertArrayEquals(original, restored)
+        }
+        directory.deleteRecursively()
+    }
+
+    @Test
     fun directStreamEncryptionCanBeDecryptedToAnOutputStream() {
         val original = ByteArray(PvidHeader.CHUNK_SIZE + 1234) { (it % 239).toByte() }
         val encryptedOutput = ByteArrayOutputStream()
