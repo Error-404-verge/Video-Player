@@ -22,10 +22,11 @@ The app remembers the encrypted destination folder and lets the user change it i
 ## Batch decryption
 
 1. Tap **Decrypt videos** and multi-select one or more .pvid files.
-2. Enter the password for each selected file. Files can have different individual passwords.
-3. PVID v4 restores the authenticated original filename and extension. Older PVID v2/v3 files fall back to their existing visible filename because those formats did not store protected filename metadata.
-4. The decrypted destination folder is remembered separately from the encrypted folder.
-5. Each selected file offers a delete-encrypted-original option. Deletion is attempted only after the restored output succeeds.
+2. Choose **Try one master password across the whole batch** to try the same master password on every selected file. The saved master password is prefilled when available.
+3. After that pass finishes, any files the master password could not unlock are listed and shown one at a time for their own password. This includes files encrypted with individual passwords and older files that need the legacy second password.
+4. Alternatively, choose **Enter a separate password for each file** to use the original per-file workflow.
+5. PVID v4 restores the authenticated original filename and extension. Older PVID v2/v3 files fall back to their existing visible filename because those formats did not store protected filename metadata.
+6. The decrypted destination folder is remembered separately from the encrypted folder. Encrypted originals are deleted only after successful decryption when the delete option is selected.
 
 ## Settings and password handling
 

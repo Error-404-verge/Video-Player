@@ -61,9 +61,13 @@ class MainActivity : Activity() {
     private data class SourceVideo(val uri: Uri, val name: String, val size: Long)
     private data class BatchDecryptItem(val uri: Uri, val title: String, val password: CharArray,
         val legacySecond: CharArray?, val deleteEncrypted: Boolean)
+    private data class BatchDecryptSource(val uri: Uri, val title: String, val info: PvidFileInfo)
     private var sourceVideos: List<SourceVideo> = emptyList()
     private var pendingCredential: CharArray? = null
     private var pendingBatchDecrypt: List<BatchDecryptItem> = emptyList()
+    private var pendingBatchMasterSources: List<BatchDecryptSource> = emptyList()
+    private var pendingBatchMasterPassword: CharArray? = null
+    private var pendingBatchMasterDeleteEncrypted = false
     private var busyText: TextView? = null
     private var pendingCredentialMode: Int = PvidHeader.MODE_MASTER
     private var pendingDeleteOriginal = false
@@ -104,6 +108,7 @@ class MainActivity : Activity() {
         clearPendingDecryption()
         pendingBatchDecrypt.forEach { wipe(it.password); wipe(it.legacySecond) }
         pendingBatchDecrypt = emptyList()
+        clearPendingBatchMaster()
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -374,6 +379,7 @@ class MainActivity : Activity() {
                     clearPendingDecryption()
                     pendingBatchDecrypt.forEach { wipe(it.password); wipe(it.legacySecond) }
                     pendingBatchDecrypt = emptyList()
+                    clearPendingBatchMaster()
                 }
             }
             return
@@ -410,7 +416,8 @@ class MainActivity : Activity() {
                 keepPermission(resultIntent)
                 saveFolder(KEY_DECRYPT_FOLDER, uri)
                 val folder = getSavedFolder(KEY_DECRYPT_FOLDER)
-                if (pendingBatchDecrypt.isNotEmpty() && folder != null) decryptBatchIntoFolder(folder)
+                if (folder != null && pendingBatchDecrypt.isNotEmpty()) decryptBatchIntoFolder(folder)
+                else if (folder != null && pendingBatchMasterSources.isNotEmpty()) decryptBatchWithMaster(folder)
                 else decryptIntoSavedFolder()
             }
             REQUEST_SETTINGS_ENCRYPT_FOLDER -> {
@@ -716,13 +723,15 @@ class MainActivity : Activity() {
     private fun showCredentialDialog(
         uri: Uri, title: String, info: PvidFileInfo, decrypt: Boolean,
         onBatchCredential: ((CharArray, CharArray?, Boolean) -> Unit)? = null,
-        onBatchCancel: (() -> Unit)? = null
+        onBatchCancel: (() -> Unit)? = null,
+        prefillSavedMaster: Boolean = true,
+        defaultDeleteEncrypted: Boolean = false
     ) {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
         }
-        val saved = if (info.credentialMode == PvidHeader.MODE_MASTER) {
+        val saved = if (info.credentialMode == PvidHeader.MODE_MASTER && prefillSavedMaster) {
             try { MasterPasswordStore.load(this) } catch (_: Exception) { null }
         } else null
         val first = field(
@@ -747,7 +756,10 @@ class MainActivity : Activity() {
             text = "Delete this encrypted .pvid file after successful decryption"
             setTextColor(Color.WHITE)
         } else null
-        deleteEncrypted?.let { add(panel, it, 0) }
+        deleteEncrypted?.let {
+            it.isChecked = defaultDeleteEncrypted
+            add(panel, it, 0)
+        }
 
         val dialog = AlertDialog.Builder(this)
             .setTitle(if (decrypt) "Decrypt " + title else "Unlock " + title)
@@ -777,15 +789,16 @@ class MainActivity : Activity() {
     }
 
     private fun startBatchDecryptCollection(uris: List<Uri>) {
-        val collected = mutableListOf<BatchDecryptItem>()
-        collectBatchCredentialAt(uris, 0, collected)
+        inspectBatchFileAt(uris, 0, mutableListOf())
     }
 
-    private fun collectBatchCredentialAt(uris: List<Uri>, index: Int, collected: MutableList<BatchDecryptItem>) {
+    private fun inspectBatchFileAt(
+        uris: List<Uri>,
+        index: Int,
+        inspected: MutableList<BatchDecryptSource>
+    ) {
         if (index >= uris.size) {
-            pendingBatchDecrypt = collected.toList()
-            val folder = getSavedFolder(KEY_DECRYPT_FOLDER)
-            if (folder == null) chooseFolder(REQUEST_DECRYPT_FOLDER) else decryptBatchIntoFolder(folder)
+            showBatchDecryptMethodDialog(inspected.toList())
             return
         }
         val uri = uris[index]
@@ -798,30 +811,336 @@ class MainActivity : Activity() {
                 val title = queryDisplayName(uri) ?: "Protected video.pvid"
                 mainHandler.post {
                     dismissBusy()
-                    showCredentialDialog(uri, title, info, true,
-                        onBatchCredential = { password, legacy, delete ->
-                            collected += BatchDecryptItem(uri, title, password, legacy, delete)
-                            collectBatchCredentialAt(uris, index + 1, collected)
-                        },
-                        onBatchCancel = {
-                            collected.forEach { wipe(it.password); wipe(it.legacySecond) }
-                            collected.clear()
-                            pendingBatchDecrypt = emptyList()
-                            showHome()
-                        })
+                    inspected += BatchDecryptSource(uri, title, info)
+                    inspectBatchFileAt(uris, index + 1, inspected)
                 }
             } catch (error: Exception) {
                 mainHandler.post {
                     dismissBusy()
-                    collected.forEach { wipe(it.password); wipe(it.legacySecond) }
-                    collected.clear()
                     showError("Could not read encrypted file", error.message ?: "Choose supported .pvid files.")
                 }
             }
         }
     }
 
-    private fun decryptBatchIntoFolder(directory: DocumentFile) {
+    private fun showBatchDecryptMethodDialog(sources: List<BatchDecryptSource>) {
+        if (sources.isEmpty()) {
+            showHome()
+            return
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        add(panel, label("Selected: " + sources.size + " encrypted video(s)", 14f), 4)
+        add(panel, label(
+            sources.take(6).joinToString("\n") { "• " + it.title } +
+                if (sources.size > 6) "\n…and " + (sources.size - 6) + " more" else "",
+            12f
+        ).apply { setTextColor(Color.rgb(170, 162, 190)) }, 8)
+
+        val savedMaster = try { MasterPasswordStore.load(this) } catch (_: Exception) { null }
+        val modes = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val masterChoice = RadioButton(this).apply {
+            text = "Try one master password across the whole batch"
+            setTextColor(Color.WHITE)
+            id = View.generateViewId()
+        }
+        val individualChoice = RadioButton(this).apply {
+            text = "Enter a separate password for each file"
+            setTextColor(Color.WHITE)
+            id = View.generateViewId()
+        }
+        modes.addView(masterChoice)
+        modes.addView(individualChoice)
+        modes.check(masterChoice.id)
+        add(panel, modes, 6)
+
+        val note = label(
+            "The master password is tried first on every selected file. Any file it cannot unlock will be shown afterward for its own password.",
+            12f
+        ).apply { setTextColor(Color.rgb(176, 166, 198)) }
+        val masterPassword = field("Master password (8+ characters)", true)
+        if (savedMaster != null) masterPassword.setText(String(savedMaster))
+        val deleteEncrypted = CheckBox(this).apply {
+            text = "Delete encrypted originals after successful decryption"
+            setTextColor(Color.WHITE)
+        }
+        add(panel, note, 5)
+        add(panel, masterPassword, 6)
+        add(panel, deleteEncrypted, 0)
+
+        fun refresh() {
+            val useMaster = modes.checkedRadioButtonId == masterChoice.id
+            note.visibility = if (useMaster) View.VISIBLE else View.GONE
+            masterPassword.visibility = if (useMaster) View.VISIBLE else View.GONE
+            deleteEncrypted.visibility = if (useMaster) View.VISIBLE else View.GONE
+        }
+        modes.setOnCheckedChangeListener { _, _ -> refresh() }
+        refresh()
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Decrypt selected videos")
+            .setView(panel)
+            .setNegativeButton("Cancel") { _, _ -> wipe(savedMaster); showHome() }
+            .setPositiveButton("Continue", null)
+            .create()
+        dialog.setOnCancelListener { wipe(savedMaster) }
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (modes.checkedRadioButtonId == masterChoice.id) {
+                    val password = masterPassword.text.toString().toCharArray()
+                    if (password.size < 8) {
+                        wipe(password)
+                        toast("Enter a master password of at least 8 characters.")
+                        return@setOnClickListener
+                    }
+                    masterPassword.text?.clear()
+                    wipe(savedMaster)
+                    dialog.dismiss()
+                    startBatchMasterDecrypt(sources, password, deleteEncrypted.isChecked)
+                } else {
+                    wipe(savedMaster)
+                    dialog.dismiss()
+                    collectIndividualBatchCredentialAt(sources, 0, mutableListOf())
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun collectIndividualBatchCredentialAt(
+        sources: List<BatchDecryptSource>,
+        index: Int,
+        collected: MutableList<BatchDecryptItem>
+    ) {
+        if (index >= sources.size) {
+            pendingBatchDecrypt = collected.toList()
+            val folder = getSavedFolder(KEY_DECRYPT_FOLDER)
+            if (folder == null) chooseFolder(REQUEST_DECRYPT_FOLDER) else decryptBatchIntoFolder(folder)
+            return
+        }
+        val source = sources[index]
+        showCredentialDialog(source.uri, source.title, source.info, true,
+            onBatchCredential = { password, legacy, delete ->
+                collected += BatchDecryptItem(source.uri, source.title, password, legacy, delete)
+                collectIndividualBatchCredentialAt(sources, index + 1, collected)
+            },
+            onBatchCancel = {
+                collected.forEach { wipe(it.password); wipe(it.legacySecond) }
+                collected.clear()
+                pendingBatchDecrypt = emptyList()
+                showHome()
+            })
+    }
+
+    private fun startBatchMasterDecrypt(
+        sources: List<BatchDecryptSource>,
+        password: CharArray,
+        deleteEncrypted: Boolean
+    ) {
+        clearPendingBatchMaster()
+        pendingBatchMasterSources = sources
+        pendingBatchMasterPassword = password
+        pendingBatchMasterDeleteEncrypted = deleteEncrypted
+        val folder = getSavedFolder(KEY_DECRYPT_FOLDER)
+        if (folder == null) chooseFolder(REQUEST_DECRYPT_FOLDER) else decryptBatchWithMaster(folder)
+    }
+
+    private fun clearPendingBatchMaster() {
+        wipe(pendingBatchMasterPassword)
+        pendingBatchMasterPassword = null
+        pendingBatchMasterSources = emptyList()
+        pendingBatchMasterDeleteEncrypted = false
+    }
+
+    private fun decryptBatchWithMaster(directory: DocumentFile) {
+        val sources = pendingBatchMasterSources
+        val password = pendingBatchMasterPassword?.copyOf()
+        val deleteEncrypted = pendingBatchMasterDeleteEncrypted
+        clearPendingBatchMaster()
+        if (sources.isEmpty() || password == null) {
+            wipe(password)
+            toast("No encrypted videos are ready to decrypt.")
+            showHome()
+            return
+        }
+
+        showBusy("Trying the master password across the batch…")
+        worker.execute {
+            val restored = mutableListOf<String>()
+            val needsPassword = mutableListOf<BatchDecryptSource>()
+            val errors = mutableListOf<String>()
+            val keptEncrypted = mutableListOf<String>()
+            try {
+                sources.forEachIndexed { index, source ->
+                    mainHandler.post {
+                        updateBusyText("Trying master password · " + (index + 1) + " of " + sources.size + "…")
+                    }
+                    val attemptPassword = password.copyOf()
+                    val openedReader = try {
+                        val descriptor = contentResolver.openFileDescriptor(source.uri, "r")
+                            ?: throw IllegalStateException("Could not open encrypted source.")
+                        PvidContainer.open(descriptor, attemptPassword)
+                    } catch (error: SecurityException) {
+                        needsPassword += source
+                        null
+                    } catch (error: Exception) {
+                        errors += source.title + ": " + (error.message ?: "Could not open encrypted file.")
+                        null
+                    } finally {
+                        wipe(attemptPassword)
+                    }
+                    if (openedReader == null) return@forEachIndexed
+
+                    var reader: PvidReader? = openedReader
+                    var destination: DocumentFile? = null
+                    try {
+                        val plainSize = openedReader.plaintextSize
+                        val usedMasterPassword = openedReader.credentialMode == PvidHeader.MODE_MASTER
+                        val outputName = safeFileName(
+                            openedReader.originalFileName ?: decryptOutputName(source.title)
+                        )
+                        val createdDestination = createUniqueFile(directory, outputName, mimeForName(outputName))
+                            ?: throw IllegalStateException("Could not create restored video " + outputName + ".")
+                        destination = createdDestination
+                        val output = contentResolver.openOutputStream(createdDestination.uri, "w")
+                            ?: throw IllegalStateException("Could not write to the decrypted-video folder.")
+                        var position = 0L
+                        val buffer = ByteArray(PvidHeader.CHUNK_SIZE)
+                        try {
+                            output.use { out ->
+                                while (position < plainSize) {
+                                    val amount = minOf(buffer.size.toLong(), plainSize - position).toInt()
+                                    val count = openedReader.readAt(position, buffer, 0, amount)
+                                    check(count == amount) { "Decrypted video ended unexpectedly." }
+                                    out.write(buffer, 0, count)
+                                    Arrays.fill(buffer, 0, count, 0.toByte())
+                                    position += count.toLong()
+                                }
+                                out.flush()
+                            }
+                        } finally {
+                            Arrays.fill(buffer, 0)
+                        }
+                        check(position == plainSize) { "Decrypted video size validation failed." }
+                        val restoredSize = createdDestination.length()
+                        check(restoredSize <= 0L || restoredSize == plainSize) {
+                            "The restored video file did not finish writing correctly."
+                        }
+                        openedReader.close()
+                        reader = null
+                        restored += createdDestination.name ?: outputName
+                        if (deleteEncrypted) {
+                            val deleted = try {
+                                DocumentFile.fromSingleUri(this, source.uri)?.delete() == true
+                            } catch (_: Exception) { false }
+                            if (!deleted) keptEncrypted += source.title
+                        }
+                        if (usedMasterPassword && !MasterPasswordStore.hasPassword(this)) {
+                            try { MasterPasswordStore.save(this, password) } catch (_: Exception) { }
+                        }
+                    } catch (error: Exception) {
+                        reader?.close()
+                        try { destination?.delete() } catch (_: Exception) { }
+                        errors += source.title + ": " + (error.message ?: "Decryption failed.")
+                    }
+                }
+            } finally {
+                wipe(password)
+            }
+            mainHandler.post {
+                dismissBusy()
+                showMasterBatchSummary(
+                    sources.size, restored, needsPassword, errors, keptEncrypted, directory, deleteEncrypted
+                )
+            }
+        }
+    }
+
+    private fun showMasterBatchSummary(
+        total: Int,
+        restored: List<String>,
+        needsPassword: List<BatchDecryptSource>,
+        errors: List<String>,
+        keptEncrypted: List<String>,
+        directory: DocumentFile,
+        deleteEncrypted: Boolean
+    ) {
+        val message = "Master-password pass restored " + restored.size + " of " + total + " video(s)." +
+            (if (restored.isNotEmpty()) "\n\nRestored: " + restored.joinToString(", ") else "") +
+            (if (needsPassword.isNotEmpty()) {
+                "\n\nNot unlocked by the master password (" + needsPassword.size + "):\n" +
+                    needsPassword.joinToString("\n") { "• " + it.title } +
+                    "\n\nEnter each remaining file's password now."
+            } else "") +
+            (if (errors.isNotEmpty()) "\n\nOther errors:\n" + errors.joinToString("\n") else "") +
+            (if (keptEncrypted.isNotEmpty()) {
+                "\n\nEncrypted originals Android kept:\n" + keptEncrypted.joinToString(", ")
+            } else "")
+        val builder = AlertDialog.Builder(this)
+            .setTitle(if (needsPassword.isNotEmpty()) "Master-password batch finished" else "Batch decryption complete")
+            .setMessage(message)
+        if (needsPassword.isNotEmpty()) {
+            builder.setPositiveButton("Enter file passwords") { _, _ ->
+                collectFallbackCredentialAt(
+                    needsPassword, 0, directory, deleteEncrypted, mutableListOf(), restored.size, total
+                )
+            }
+            builder.setNegativeButton("Done") { _, _ -> showHome() }
+        } else {
+            builder.setPositiveButton("Done") { _, _ -> showHome() }
+        }
+        builder.show()
+    }
+
+    private fun collectFallbackCredentialAt(
+        sources: List<BatchDecryptSource>,
+        index: Int,
+        directory: DocumentFile,
+        defaultDeleteEncrypted: Boolean,
+        collected: MutableList<BatchDecryptItem>,
+        initiallyRestored: Int,
+        originalBatchSize: Int
+    ) {
+        if (index >= sources.size) {
+            if (collected.isEmpty()) {
+                AlertDialog.Builder(this)
+                    .setTitle("Batch decryption finished")
+                    .setMessage(
+                        "The master password restored " + initiallyRestored + " of " + originalBatchSize +
+                            " video(s). No additional file passwords were entered."
+                    )
+                    .setPositiveButton("Done") { _, _ -> showHome() }
+                    .show()
+            } else {
+                pendingBatchDecrypt = collected.toList()
+                decryptBatchIntoFolder(directory, "Individual-password retry results")
+            }
+            return
+        }
+        val source = sources[index]
+        showCredentialDialog(
+            source.uri, source.title, source.info, true,
+            onBatchCredential = { password, legacy, delete ->
+                collected += BatchDecryptItem(source.uri, source.title, password, legacy, delete)
+                collectFallbackCredentialAt(
+                    sources, index + 1, directory, defaultDeleteEncrypted, collected,
+                    initiallyRestored, originalBatchSize
+                )
+            },
+            onBatchCancel = {
+                collectFallbackCredentialAt(
+                    sources, index + 1, directory, defaultDeleteEncrypted, collected,
+                    initiallyRestored, originalBatchSize
+                )
+            },
+            prefillSavedMaster = false,
+            defaultDeleteEncrypted = defaultDeleteEncrypted
+        )
+    }
+
+    private fun decryptBatchIntoFolder(directory: DocumentFile, resultTitle: String = "Batch decryption complete") {
         val entries = pendingBatchDecrypt
         if (entries.isEmpty()) { toast("No encrypted videos selected."); showHome(); return }
         showBusy("Preparing batch decryption…")
@@ -892,7 +1211,7 @@ class MainActivity : Activity() {
                     (if (restored.isNotEmpty()) "\nRestored: " + restored.joinToString(", ") else "") +
                     (if (failures.isNotEmpty()) "\n\nFailed:\n" + failures.joinToString("\n") else "") +
                     (if (keptEncrypted.isNotEmpty()) "\n\nEncrypted originals Android kept:\n" + keptEncrypted.joinToString(", ") else "")
-                AlertDialog.Builder(this).setTitle("Batch decryption complete")
+                AlertDialog.Builder(this).setTitle(resultTitle)
                     .setMessage(message).setPositiveButton("Done") { _, _ -> showHome() }.show()
             }
         }

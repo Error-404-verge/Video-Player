@@ -19,11 +19,11 @@
 
 ## Decryption workflow
 
-1. Users may multi-select PVID files. The app inspects each file and prompts for its password separately so files encrypted with different individual passwords can be processed together.
-2. After the reader authenticates the password, it decrypts and authenticates the v4 filename metadata. Older v2/v3 files use a fallback derived from their visible encrypted filename.
-3. The video is streamed one authenticated chunk at a time into the remembered decrypted destination folder.
-4. Output size is checked before any optional encrypted-source deletion is attempted.
-5. Failed items are reported individually; the failed partial output is removed where the storage provider allows it.
+1. Users may multi-select PVID files. The app inspects the batch and offers a shared master-password pass or the existing separate-password-per-file workflow.
+2. In shared-master mode, the same password is tried against every selected file. Files that reject it at the key-envelope stage are collected and shown afterward for individual password entry; legacy v2 files can also request their separate legacy password at that stage.
+3. Once a reader authenticates, the app decrypts and authenticates the v4 filename metadata. Older v2/v3 files use a fallback derived from their visible encrypted filename.
+4. The video is streamed one authenticated chunk at a time into the remembered decrypted destination folder.
+5. Output size is checked before any optional encrypted-source deletion is attempted. Partial outputs are removed where the storage provider allows it.
 
 ## Passwords
 

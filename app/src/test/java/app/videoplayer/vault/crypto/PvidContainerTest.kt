@@ -59,6 +59,34 @@ class PvidContainerTest {
     }
 
     @Test
+    fun oneMasterPasswordCanBeTriedAcrossFilesAndIndividualFilesRemainForFallback() {
+        val directory = createTempDir(prefix = "pvid-master-batch")
+        val master = "batch-master-123".toCharArray()
+        val individual = "file-password-456".toCharArray()
+        val firstSource = File(directory, "first.mp4").apply { writeBytes(ByteArray(20_000) { 1 }) }
+        val secondSource = File(directory, "second.mp4").apply { writeBytes(ByteArray(22_000) { 2 }) }
+        val individualSource = File(directory, "private.mp4").apply { writeBytes(ByteArray(24_000) { 3 }) }
+        val first = File(directory, "1.pvid")
+        val second = File(directory, "2.pvid")
+        val individualFile = File(directory, "3.pvid")
+
+        PvidContainer.encryptFile(firstSource, first, master, PvidHeader.MODE_MASTER)
+        PvidContainer.encryptFile(secondSource, second, master, PvidHeader.MODE_MASTER)
+        PvidContainer.encryptFile(individualSource, individualFile, individual, PvidHeader.MODE_INDIVIDUAL)
+
+        PvidContainer.open(first, master).use { assertEquals(firstSource.length(), it.plaintextSize) }
+        PvidContainer.open(second, master).use { assertEquals(secondSource.length(), it.plaintextSize) }
+        try {
+            PvidContainer.open(individualFile, master)
+            fail("A file with a different individual password must be left for the fallback prompt.")
+        } catch (_: SecurityException) { }
+        PvidContainer.open(individualFile, individual).use {
+            assertEquals(individualSource.length(), it.plaintextSize)
+        }
+        directory.deleteRecursively()
+    }
+
+    @Test
     fun directStreamEncryptionCanBeDecryptedToAnOutputStream() {
         val original = ByteArray(PvidHeader.CHUNK_SIZE + 1234) { (it % 239).toByte() }
         val encryptedOutput = ByteArrayOutputStream()
